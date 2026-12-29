@@ -510,28 +510,39 @@
 
     <script>
         // =========================================================================
-        // KONFIGURASI APLIKASI & DEPLOYMENT (GITHUB + VERCEL / GOOGLE APPS SCRIPT)
+        // KONFIGURASI APLIKASI & DEPLOYMENT (GITHUB + VERCEL / SUPABASE SQL / GAS)
         // =========================================================================
-        const IS_PREVIEW = false; // Set false saat sudah live dengan backend cloud
-        const DEFAULT_CLOUD_API_URL = 'https://script.google.com/macros/s/AKfycbxht-nCsne3b37pGAl_vtAYx8Qk9qwAhNgpGBF-w6waHneP6GvxkU5d4NytKqPiYsCO4g/exec'; // Opsional: isi URL Web App GAS (/exec) jika ingin hardcode sebelum push GitHub
-        const DEFAULT_CLOUD_API_TOKEN = ''; // Opsional: isi Secret Token jika diaktifkan di Code.gs
+        const IS_PREVIEW = false; // Set false saat sudah live dengan backend cloud/SQL
+        const DEFAULT_DB_PROVIDER = 'gas'; // Pilihan: 'gas' | 'supabase' | 'custom_sql'
+        const DEFAULT_CLOUD_API_URL = 'https://script.google.com/macros/s/AKfycbxht-nCsne3b37pGAl_vtAYx8Qk9qwAhNgpGBF-w6waHneP6GvxkU5d4NytKqPiYsCO4g/exec'; // URL Web App GAS (/exec) atau Endpoint REST SQL Custom
+        const DEFAULT_CLOUD_API_TOKEN = ''; // Opsional: Secret Token jika diaktifkan di Code.gs / API
+        const DEFAULT_SUPABASE_URL = ''; // Opsional: Project URL Supabase (mis. https://xxxx.supabase.co)
+        const DEFAULT_SUPABASE_ANON_KEY = ''; // Opsional: Anon / Publishable Key Supabase
         const CLOUD_CONFIG_STORAGE_KEY = 'PROCUREFLOW_CLOUD_CONFIG_V1';
         const LOCAL_STORAGE_KEY = 'PROCUREFLOW_ERP_STATE_V4';
 
-        // ==================== CLOUD CONFIG HELPERS ====================
+        // ==================== CLOUD & SQL CONFIG HELPERS ====================
         function getCloudConfig() {
+            const inferredProvider = (DEFAULT_SUPABASE_URL && DEFAULT_SUPABASE_ANON_KEY) ? 'supabase' : DEFAULT_DB_PROVIDER;
             try {
                 const raw = localStorage.getItem(CLOUD_CONFIG_STORAGE_KEY);
                 const parsed = raw ? JSON.parse(raw) : {};
+                const provider = String(parsed.provider || inferredProvider || 'gas').trim().toLowerCase();
                 return {
+                    provider: (provider === 'supabase' || provider === 'custom_sql') ? provider : 'gas',
                     apiUrl: String(parsed.apiUrl !== undefined ? parsed.apiUrl : DEFAULT_CLOUD_API_URL).trim(),
                     apiToken: String(parsed.apiToken !== undefined ? parsed.apiToken : DEFAULT_CLOUD_API_TOKEN).trim(),
+                    supabaseUrl: String(parsed.supabaseUrl !== undefined ? parsed.supabaseUrl : DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, ''),
+                    supabaseAnonKey: String(parsed.supabaseAnonKey !== undefined ? parsed.supabaseAnonKey : DEFAULT_SUPABASE_ANON_KEY).trim(),
                     hideDemoBox: Boolean(parsed.hideDemoBox)
                 };
             } catch (e) {
                 return {
+                    provider: inferredProvider,
                     apiUrl: DEFAULT_CLOUD_API_URL,
                     apiToken: DEFAULT_CLOUD_API_TOKEN,
+                    supabaseUrl: String(DEFAULT_SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+                    supabaseAnonKey: DEFAULT_SUPABASE_ANON_KEY,
                     hideDemoBox: false
                 };
             }
@@ -539,9 +550,13 @@
 
         function saveCloudConfig(cfg) {
             try {
+                const provider = String(cfg.provider || 'gas').trim().toLowerCase();
                 localStorage.setItem(CLOUD_CONFIG_STORAGE_KEY, JSON.stringify({
+                    provider: (provider === 'supabase' || provider === 'custom_sql') ? provider : 'gas',
                     apiUrl: String(cfg.apiUrl || '').trim(),
                     apiToken: String(cfg.apiToken || '').trim(),
+                    supabaseUrl: String(cfg.supabaseUrl || '').trim().replace(/\/+$/, ''),
+                    supabaseAnonKey: String(cfg.supabaseAnonKey || '').trim(),
                     hideDemoBox: Boolean(cfg.hideDemoBox)
                 }));
             } catch (e) {
@@ -551,7 +566,17 @@
 
         function isCloudApiConfigured() {
             const cfg = getCloudConfig();
+            if (cfg.provider === 'supabase') {
+                return Boolean(cfg.supabaseUrl && /^https?:\/\//i.test(cfg.supabaseUrl) && cfg.supabaseAnonKey);
+            }
             return Boolean(cfg.apiUrl && /^https?:\/\//i.test(cfg.apiUrl));
+        }
+
+        function getCloudSourceLabel() {
+            const cfg = getCloudConfig();
+            if (cfg.provider === 'supabase') return 'Supabase SQL';
+            if (cfg.provider === 'custom_sql') return 'Custom SQL API';
+            return 'Cloud API (GAS)';
         }
 
         function isGasEnv() {
@@ -560,23 +585,64 @@
 
         function getDeployEnvironmentLabel() {
             const host = String(window.location.hostname || '');
-            if (isCloudApiConfigured()) return 'Cloud API Aktif';
+            if (isCloudApiConfigured()) return getCloudSourceLabel() + ' Aktif';
             if (isGasEnv()) return 'Google Apps Script';
             if (host.includes('vercel.app')) return 'Vercel (Lokal Browser)';
             if (host.includes('github.io')) return 'GitHub Pages (Lokal)';
             return IS_PREVIEW ? 'Mode Preview Lokal' : 'Mode Lokal (Offline)';
         }
 
+        function callSupabaseRpc(rpcName, paramsObj, cfg) {
+            const url = cfg.supabaseUrl + '/rest/v1/rpc/' + encodeURIComponent(rpcName);
+            return fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'apikey': cfg.supabaseAnonKey,
+                    'Authorization': 'Bearer ' + cfg.supabaseAnonKey
+                },
+                body: JSON.stringify(paramsObj || {})
+            }).then(function (resp) {
+                return resp.text().then(function (txt) {
+                    let parsed = null;
+                    try { parsed = txt ? JSON.parse(txt) : null; } catch (err) {}
+                    if (!resp.ok) {
+                        const msg = (parsed && (parsed.message || parsed.error || parsed.hint)) || ('HTTP ' + resp.status + ' ' + resp.statusText);
+                        throw new Error('Supabase SQL Error: ' + msg);
+                    }
+                    return parsed;
+                });
+            });
+        }
+
         function callCloudApi(action, payloadObj) {
             const cfg = getCloudConfig();
+            if (cfg.provider === 'supabase') {
+                if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+                    return Promise.reject(new Error('Supabase URL atau Anon Key belum dikonfigurasi.'));
+                }
+                if (action === 'ping') return callSupabaseRpc('erp_ping', {}, cfg);
+                if (action === 'getData') return callSupabaseRpc('erp_get_all', {}, cfg);
+                if (action === 'syncAll') return callSupabaseRpc('erp_sync_all', { payload: (payloadObj && payloadObj.data) || {} }, cfg);
+                if (action === 'verifyLogin') {
+                    return callSupabaseRpc('erp_verify_login', {
+                        p_role: String((payloadObj && payloadObj.role) || ''),
+                        p_username: String((payloadObj && payloadObj.username) || ''),
+                        p_password: String((payloadObj && payloadObj.password) || '')
+                    }, cfg);
+                }
+                return Promise.reject(new Error('Action Supabase tidak dikenal: ' + action));
+            }
+
             if (!cfg.apiUrl) {
                 return Promise.reject(new Error('URL Cloud API belum dikonfigurasi.'));
             }
             const bodyObj = Object.assign({ action: action, token: cfg.apiToken || '' }, payloadObj || {});
+            const contentType = cfg.provider === 'custom_sql' ? 'application/json' : 'text/plain;charset=utf-8';
             // Header text/plain menghindari CORS preflight OPTIONS pada Web App Google Apps Script
             return fetch(cfg.apiUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                headers: { 'Content-Type': contentType },
                 body: JSON.stringify(bodyObj)
             }).then(function (resp) {
                 if (!resp.ok) {
@@ -973,27 +1039,17 @@
         let appInitialized = false;
 
         function loadLocalState() {
+            const def = getDefaultState();
             try {
                 const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
                 if (raw) {
                     const parsed = JSON.parse(raw);
-                    const def = getDefaultState();
-                    return {
-                        companies: Array.isArray(parsed.companies) ? parsed.companies : def.companies,
-                        customers: Array.isArray(parsed.customers) ? parsed.customers : def.customers,
-                        products: Array.isArray(parsed.products) ? parsed.products : def.products,
-                        purchaseOrders: Array.isArray(parsed.purchaseOrders) ? parsed.purchaseOrders : def.purchaseOrders,
-                        supplierPurchases: Array.isArray(parsed.supplierPurchases) ? parsed.supplierPurchases : def.supplierPurchases,
-                        invoices: Array.isArray(parsed.invoices) ? parsed.invoices : def.invoices,
-                        expenses: Array.isArray(parsed.expenses) ? parsed.expenses : def.expenses,
-                        deliveries: Array.isArray(parsed.deliveries) ? parsed.deliveries : def.deliveries,
-                        users: normalizeUsers(parsed.users)
-                    };
+                    return normalizeERPState(parsed, def);
                 }
             } catch (e) {
                 console.warn('LocalStorage load fallback:', e);
             }
-            return getDefaultState();
+            return def;
         }
 
         function saveLocalState() {
@@ -1044,10 +1100,311 @@
                 .replace(/\n/g, '\\n');
         }
 
-        function fmtRp(num) {
+        // Helper format angka & input Rupiah bertanda titik otomatis (mis. 1.500.000)
+        function formatNumberDot(num) {
             const n = Math.round(Number(num || 0));
             const sign = n < 0 ? '-' : '';
-            return sign + 'Rp ' + Math.abs(n).toLocaleString('id-ID');
+            return sign + String(Math.abs(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+        }
+
+        function formatRupiahInputVal(val, allowEmpty) {
+            const raw = String(val === undefined || val === null ? '' : val);
+            if (allowEmpty && raw.trim() === '') return '';
+            const digitsOnly = raw.replace(/\D/g, '');
+            if (!digitsOnly) return allowEmpty ? '' : '0';
+            const cleaned = digitsOnly.replace(/^0+(?=\d)/, '');
+            return cleaned.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+        }
+
+        function rupiahInputInitial(num) {
+            const n = Math.round(Number(num || 0));
+            return n !== 0 ? formatNumberDot(n) : '';
+        }
+
+        function parseRupiahInput(val) {
+            if (typeof val === 'number') return isNaN(val) ? 0 : Math.round(val);
+            const raw = String(val === undefined || val === null ? '' : val).trim();
+            if (!raw) return 0;
+            const digits = raw.replace(/\D/g, '');
+            if (!digits) return 0;
+            return Number(digits);
+        }
+
+        // Parser angka fleksibel untuk data lama dari Google Sheets, SQL (15000.00), JSON, maupun format Rupiah (Rp 15.000,-)
+        function parseFlexibleNumber(val) {
+            if (val === undefined || val === null || val === '') return 0;
+            if (typeof val === 'number') return isFinite(val) ? Math.round(val) : 0;
+            let raw = String(val).trim();
+            if (!raw) return 0;
+            raw = raw.replace(/rp\.?/gi, '').replace(/,-$/g, '').replace(/\s+/g, '');
+            raw = raw.replace(/[^0-9.,-]/g, '');
+            if (!raw || raw === '-') return 0;
+
+            const isNeg = raw.charAt(0) === '-';
+            let s = raw.replace(/-/g, '');
+            const hasDot = s.indexOf('.') !== -1;
+            const hasComma = s.indexOf(',') !== -1;
+
+            if (hasDot && hasComma) {
+                if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                    s = s.replace(/\./g, '').replace(',', '.');
+                } else {
+                    s = s.replace(/,/g, '');
+                }
+            } else if (hasDot) {
+                const dotCount = (s.match(/\./g) || []).length;
+                if (dotCount > 1) {
+                    s = s.replace(/\./g, '');
+                } else if (/^[1-9]\d*\.\d{3}$/.test(s)) {
+                    s = s.replace(/\./g, '');
+                }
+            } else if (hasComma) {
+                const commaCount = (s.match(/,/g) || []).length;
+                if (commaCount > 1) {
+                    s = s.replace(/,/g, '');
+                } else if (/^[1-9]\d*,\d{3}$/.test(s)) {
+                    s = s.replace(/,/g, '');
+                } else {
+                    s = s.replace(',', '.');
+                }
+            }
+
+            const n = parseFloat(s);
+            if (!isFinite(n)) return 0;
+            return Math.round(isNeg ? -n : n);
+        }
+
+        function safeParseArrayField(val) {
+            if (Array.isArray(val)) return val;
+            if (typeof val !== 'string') return [];
+            let current = val.trim();
+            if (!current) return [];
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const parsed = JSON.parse(current);
+                    if (Array.isArray(parsed)) return parsed;
+                    if (typeof parsed === 'string') { current = parsed; continue; }
+                    return [];
+                } catch (e) {
+                    return [];
+                }
+            }
+            return [];
+        }
+
+        function pickFirstDefined(obj, keys, fallbackVal) {
+            if (!obj || typeof obj !== 'object') return fallbackVal;
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== '') {
+                    return obj[k];
+                }
+            }
+            return fallbackVal;
+        }
+
+        function normProductMatchKey(val) {
+            return String(val || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+        }
+
+        function normalizeProductRecord(raw, idx) {
+            const p = raw && typeof raw === 'object' ? raw : {};
+            const buyRaw = pickFirstDefined(p, ['buyPrice', 'buy_price', 'hargaBeli', 'harga_beli', 'costPrice', 'cost_price', 'hpp'], 0);
+            const sellRaw = pickFirstDefined(p, ['sellPrice', 'sell_price', 'hargaJual', 'harga_jual', 'unitPrice', 'unit_price', 'price', 'harga'], 0);
+            const codeVal = String(pickFirstDefined(p, ['code', 'materialCode', 'material_code', 'kode', 'sku'], '')).trim();
+            return Object.assign({}, p, {
+                id: String(pickFirstDefined(p, ['id'], 'PRD-' + String((idx || 0) + 1).padStart(3, '0'))),
+                code: codeVal || ('PRD-' + String((idx || 0) + 1).padStart(3, '0')),
+                name: String(pickFirstDefined(p, ['name', 'productName', 'nama', 'namaProduk', 'nama_produk'], '')).trim(),
+                category: String(pickFirstDefined(p, ['category', 'kategori'], PRODUCT_CATEGORIES[0])).trim(),
+                spec: String(pickFirstDefined(p, ['spec', 'spesifikasi', 'description'], '--')).trim() || '--',
+                uom: String(pickFirstDefined(p, ['uom', 'satuan', 'unit'], 'PCS')).trim().toUpperCase() || 'PCS',
+                supplier: String(pickFirstDefined(p, ['supplier', 'namaSupplier', 'vendor'], '')).trim(),
+                buyPrice: parseFlexibleNumber(buyRaw),
+                sellPrice: parseFlexibleNumber(sellRaw)
+            });
+        }
+
+        function normalizePOItemRecord(raw, idx) {
+            const it = raw && typeof raw === 'object' ? raw : {};
+            const sellRaw = pickFirstDefined(it, ['sellPrice', 'sell_price', 'hargaJual', 'harga_jual', 'unitPrice', 'unit_price', 'price', 'harga'], 0);
+            const buyRaw = pickFirstDefined(it, ['buyPrice', 'buy_price', 'hargaBeli', 'harga_beli', 'costPrice', 'cost_price', 'hpp'], 0);
+            return Object.assign({}, it, {
+                id: String(pickFirstDefined(it, ['id'], 'IT-' + String((idx || 0) + 1))),
+                name: String(pickFirstDefined(it, ['name', 'productName', 'nama', 'namaBarang', 'nama_barang'], '')).trim(),
+                materialCode: String(pickFirstDefined(it, ['materialCode', 'material_code', 'code', 'kode', 'sku'], '')).trim(),
+                category: String(pickFirstDefined(it, ['category', 'kategori'], PRODUCT_CATEGORIES[0])).trim(),
+                spec: String(pickFirstDefined(it, ['spec', 'spesifikasi'], '--')).trim() || '--',
+                prNo: String(pickFirstDefined(it, ['prNo', 'pr_no'], '')).trim(),
+                qty: parseFlexibleNumber(pickFirstDefined(it, ['qty', 'quantity', 'jumlah'], 1)) || 0,
+                purchasedQty: parseFlexibleNumber(pickFirstDefined(it, ['purchasedQty', 'purchased_qty'], 0)),
+                deliveredQty: parseFlexibleNumber(pickFirstDefined(it, ['deliveredQty', 'delivered_qty'], 0)),
+                uom: String(pickFirstDefined(it, ['uom', 'satuan', 'unit'], 'PCS')).trim().toUpperCase() || 'PCS',
+                buyPrice: parseFlexibleNumber(buyRaw),
+                sellPrice: parseFlexibleNumber(sellRaw),
+                discount: parseFlexibleNumber(pickFirstDefined(it, ['discount', 'diskon'], 0)),
+                ready: Boolean(it.ready)
+            });
+        }
+
+        function normalizePORecord(raw, idx) {
+            const po = raw && typeof raw === 'object' ? raw : {};
+            const items = safeParseArrayField(po.items).map(normalizePOItemRecord);
+            return Object.assign({}, po, {
+                id: String(pickFirstDefined(po, ['id'], 'PO-' + String((idx || 0) + 1))),
+                poNumber: String(pickFirstDefined(po, ['poNumber', 'po_number', 'noPo'], '')).trim(),
+                poDate: String(pickFirstDefined(po, ['poDate', 'po_date', 'date'], todayISO())).trim(),
+                companyId: String(pickFirstDefined(po, ['companyId', 'company_id'], '')).trim(),
+                customerId: String(pickFirstDefined(po, ['customerId', 'customer_id'], '')).trim(),
+                deadline: String(pickFirstDefined(po, ['deadline'], '')).trim(),
+                deliveryTo: String(pickFirstDefined(po, ['deliveryTo', 'delivery_to'], '')).trim(),
+                paymentTerm: String(pickFirstDefined(po, ['paymentTerm', 'payment_term'], 'Tempo 30 Hari')).trim(),
+                paymentStatus: String(pickFirstDefined(po, ['paymentStatus', 'payment_status'], 'Hutang')).trim(),
+                dpAmount: parseFlexibleNumber(pickFirstDefined(po, ['dpAmount', 'dp_amount'], 0)),
+                notes: String(pickFirstDefined(po, ['notes'], '')),
+                extraDiscount: parseFlexibleNumber(pickFirstDefined(po, ['extraDiscount', 'extra_discount'], 0)),
+                vatRate: parseFlexibleNumber(pickFirstDefined(po, ['vatRate', 'vat_rate'], 0)),
+                pphAmount: parseFlexibleNumber(pickFirstDefined(po, ['pphAmount', 'pph_amount'], 0)),
+                status: String(pickFirstDefined(po, ['status'], 'Diproses')).trim(),
+                deliveryStatus: String(pickFirstDefined(po, ['deliveryStatus', 'delivery_status'], 'Belum Dikirim')).trim(),
+                shippingNote: String(pickFirstDefined(po, ['shippingNote', 'shipping_note'], '')),
+                expenseAutoSynced: po.expenseAutoSynced === true || String(po.expenseAutoSynced || po.expense_auto_synced || '').toLowerCase() === 'true',
+                items: items
+            });
+        }
+
+        function normalizeSupplierPurchaseRecord(raw) {
+            const sp = raw && typeof raw === 'object' ? raw : {};
+            const details = safeParseArrayField(pickFirstDefined(sp, ['itemsDetail', 'items_detail'], [])).map(function (d) {
+                return Object.assign({}, d, {
+                    itemId: String(pickFirstDefined(d, ['itemId', 'item_id'], '')),
+                    name: String(pickFirstDefined(d, ['name', 'nama'], '')).trim(),
+                    qtyOrder: parseFlexibleNumber(pickFirstDefined(d, ['qtyOrder', 'qty_order', 'qty'], 0)),
+                    buyPrice: parseFlexibleNumber(pickFirstDefined(d, ['buyPrice', 'buy_price', 'hargaBeli', 'harga_beli', 'price'], 0))
+                });
+            });
+            return Object.assign({}, sp, {
+                poId: String(pickFirstDefined(sp, ['poId', 'po_id'], '')).trim(),
+                companyId: String(pickFirstDefined(sp, ['companyId', 'company_id'], '')).trim(),
+                supPoNum: String(pickFirstDefined(sp, ['supPoNum', 'sup_po_num'], '')).trim(),
+                customerPoNum: String(pickFirstDefined(sp, ['customerPoNum', 'customer_po_num'], '')).trim(),
+                amount: parseFlexibleNumber(sp.amount),
+                itemStatus: String(pickFirstDefined(sp, ['itemStatus', 'item_status'], 'Sudah Dipesan')).trim(),
+                payStatus: String(pickFirstDefined(sp, ['payStatus', 'pay_status'], 'Belum Lunas')).trim(),
+                itemsDetail: details
+            });
+        }
+
+        function normalizeDeliveryRecord(raw) {
+            const d = raw && typeof raw === 'object' ? raw : {};
+            const items = safeParseArrayField(d.items).map(function (it) {
+                return Object.assign({}, it, {
+                    name: String(pickFirstDefined(it, ['name', 'nama'], '')).trim(),
+                    materialCode: String(pickFirstDefined(it, ['materialCode', 'material_code', 'code'], '')).trim(),
+                    spec: String(pickFirstDefined(it, ['spec', 'spesifikasi'], '--')).trim() || '--',
+                    qtySent: parseFlexibleNumber(pickFirstDefined(it, ['qtySent', 'qty_sent', 'qty'], 0)),
+                    qtyPO: parseFlexibleNumber(pickFirstDefined(it, ['qtyPO', 'qty_po'], 0)),
+                    totalDeliveredAfter: parseFlexibleNumber(pickFirstDefined(it, ['totalDeliveredAfter', 'total_delivered_after'], 0)),
+                    uom: String(pickFirstDefined(it, ['uom', 'satuan'], 'PCS')).trim().toUpperCase() || 'PCS',
+                    unitPrice: parseFlexibleNumber(pickFirstDefined(it, ['unitPrice', 'unit_price', 'sellPrice', 'price'], 0))
+                });
+            });
+            return Object.assign({}, d, {
+                sjNumber: String(pickFirstDefined(d, ['sjNumber', 'sj_number'], '')).trim(),
+                companyId: String(pickFirstDefined(d, ['companyId', 'company_id'], '')).trim(),
+                poId: String(pickFirstDefined(d, ['poId', 'po_id'], '')).trim(),
+                poNumber: String(pickFirstDefined(d, ['poNumber', 'po_number'], '')).trim(),
+                customerName: String(pickFirstDefined(d, ['customerName', 'customer_name'], '')).trim(),
+                totalValue: parseFlexibleNumber(pickFirstDefined(d, ['totalValue', 'total_value'], 0)),
+                items: items
+            });
+        }
+
+        function normalizeInvoiceRecord(raw) {
+            const inv = raw && typeof raw === 'object' ? raw : {};
+            return Object.assign({}, inv, {
+                poId: String(pickFirstDefined(inv, ['poId', 'po_id'], '')).trim(),
+                docType: String(pickFirstDefined(inv, ['docType', 'doc_type'], 'INVOICE')).trim(),
+                issuePlaceDate: String(pickFirstDefined(inv, ['issuePlaceDate', 'issue_place_date'], '')).trim(),
+                companyId: String(pickFirstDefined(inv, ['companyId', 'company_id'], '')).trim(),
+                invNumber: String(pickFirstDefined(inv, ['invNumber', 'inv_number'], '')).trim(),
+                customerName: String(pickFirstDefined(inv, ['customerName', 'customer_name'], '')).trim(),
+                poNumber: String(pickFirstDefined(inv, ['poNumber', 'po_number'], '')).trim(),
+                dueDate: String(pickFirstDefined(inv, ['dueDate', 'due_date'], '')).trim(),
+                discount: parseFlexibleNumber(inv.discount),
+                subTotal: parseFlexibleNumber(pickFirstDefined(inv, ['subTotal', 'sub_total'], 0)),
+                vatAmount: parseFlexibleNumber(pickFirstDefined(inv, ['vatAmount', 'vat_amount'], 0)),
+                total: parseFlexibleNumber(inv.total),
+                remaining: parseFlexibleNumber(inv.remaining)
+            });
+        }
+
+        function normalizeExpenseRecord(raw) {
+            const ex = raw && typeof raw === 'object' ? raw : {};
+            return Object.assign({}, ex, {
+                poId: String(pickFirstDefined(ex, ['poId', 'po_id'], '')).trim(),
+                companyId: String(pickFirstDefined(ex, ['companyId', 'company_id'], '')).trim(),
+                poNumber: String(pickFirstDefined(ex, ['poNumber', 'po_number'], '')).trim(),
+                amount: parseFlexibleNumber(ex.amount),
+                autoFromPO: ex.autoFromPO === true || String(ex.autoFromPO || ex.auto_from_po || '').toLowerCase() === 'true'
+            });
+        }
+
+        function normalizeERPState(raw, fallbackObj) {
+            const fb = fallbackObj || getDefaultState();
+            const src = raw && typeof raw === 'object' ? raw : {};
+            return {
+                companies: Array.isArray(src.companies) ? src.companies.map(function (c) {
+                    return Object.assign({}, c, {
+                        omzet: parseFlexibleNumber(c.omzet),
+                        hpp: parseFlexibleNumber(c.hpp),
+                        opex: parseFlexibleNumber(c.opex),
+                        piutang: parseFlexibleNumber(c.piutang),
+                        utang: parseFlexibleNumber(c.utang)
+                    });
+                }) : fb.companies,
+                customers: Array.isArray(src.customers) ? src.customers.map(function (c) {
+                    return Object.assign({}, c, {
+                        totalBuy: parseFlexibleNumber(pickFirstDefined(c, ['totalBuy', 'total_buy'], 0)),
+                        piutang: parseFlexibleNumber(c.piutang)
+                    });
+                }) : fb.customers,
+                products: Array.isArray(src.products) ? src.products.map(normalizeProductRecord) : fb.products,
+                purchaseOrders: Array.isArray(src.purchaseOrders) ? src.purchaseOrders.map(normalizePORecord) : fb.purchaseOrders,
+                supplierPurchases: Array.isArray(src.supplierPurchases) ? src.supplierPurchases.map(normalizeSupplierPurchaseRecord) : fb.supplierPurchases,
+                invoices: Array.isArray(src.invoices) ? src.invoices.map(normalizeInvoiceRecord) : fb.invoices,
+                expenses: Array.isArray(src.expenses) ? src.expenses.map(normalizeExpenseRecord) : fb.expenses,
+                deliveries: Array.isArray(src.deliveries) ? src.deliveries.map(normalizeDeliveryRecord) : fb.deliveries,
+                users: normalizeUsers(src.users)
+            };
+        }
+
+        function onRupiahInputMask(el, allowEmpty) {
+            if (!el) return;
+            const oldVal = el.value;
+            const selStart = el.selectionStart !== null ? el.selectionStart : oldVal.length;
+            const digitsBeforeCursor = oldVal.slice(0, selStart).replace(/\D/g, '').length;
+            const formatted = formatRupiahInputVal(oldVal, allowEmpty);
+            el.value = formatted;
+            if (document.activeElement === el && typeof el.setSelectionRange === 'function') {
+                let newPos = 0;
+                let seenDigits = 0;
+                for (let i = 0; i < formatted.length; i++) {
+                    if (/\d/.test(formatted[i])) seenDigits++;
+                    if (seenDigits >= digitsBeforeCursor) {
+                        newPos = i + 1;
+                        break;
+                    }
+                }
+                if (digitsBeforeCursor === 0) newPos = 0;
+                else if (seenDigits < digitsBeforeCursor) newPos = formatted.length;
+                try { el.setSelectionRange(newPos, newPos); } catch (e) {}
+            }
+        }
+
+        function fmtRp(num) {
+            const n = Math.round(Number(num || 0));
+            return (n < 0 ? '-' : '') + 'Rp ' + formatNumberDot(Math.abs(n));
         }
 
         function fmtCompactRp(num) {
@@ -1195,28 +1552,29 @@
         }
 
         function calcPOTotals(po) {
-            const items = Array.isArray(po.items) ? po.items : [];
+            const items = safeParseArrayField(po && po.items);
             let subTotal = 0;
             let totalHpp = 0;
             let totalQty = 0;
             let totalPurchased = 0;
             let totalDelivered = 0;
-            items.forEach(function (it) {
-                const qty = Number(it.qty || 0);
-                const sell = Number(it.sellPrice || 0);
-                const buy = Number(it.buyPrice || 0);
-                const disc = Number(it.discount || 0);
+            items.forEach(function (rawIt) {
+                const it = normalizePOItemRecord(rawIt);
+                const qty = parseFlexibleNumber(it.qty);
+                const sell = parseFlexibleNumber(it.sellPrice);
+                const buy = parseFlexibleNumber(it.buyPrice);
+                const disc = parseFlexibleNumber(it.discount);
                 subTotal += Math.max(0, (qty * sell) - disc);
                 totalHpp += qty * buy;
                 totalQty += qty;
-                totalPurchased += Number(it.purchasedQty || 0);
-                totalDelivered += Number(it.deliveredQty || 0);
+                totalPurchased += parseFlexibleNumber(it.purchasedQty);
+                totalDelivered += parseFlexibleNumber(it.deliveredQty);
             });
-            const extraDisc = Number(po.extraDiscount || 0);
+            const extraDisc = parseFlexibleNumber(po && po.extraDiscount);
             const afterDisc = Math.max(0, subTotal - extraDisc);
-            const vatRate = Number(po.vatRate || 0);
+            const vatRate = parseFlexibleNumber(po && po.vatRate);
             const vatAmount = Math.round(afterDisc * vatRate / 100);
-            const pphAmount = Number(po.pphAmount || 0);
+            const pphAmount = parseFlexibleNumber(po && po.pphAmount);
             const grandTotal = afterDisc + vatAmount - pphAmount;
             return { subTotal, extraDisc, afterDisc, vatRate, vatAmount, pphAmount, grandTotal, totalHpp, totalQty, totalPurchased, totalDelivered };
         }
@@ -1313,19 +1671,24 @@
             if (data && data.initialized === false) {
                 setSyncBadge(sourceLabel + ' (Belum Diisi — Siap Push)');
                 if (manualTrigger) {
-                    showToast('Cloud Spreadsheet masih kosong. Klik "Push Cloud" di menu Pengaturan untuk mengunggah data awal.', 'warn');
+                    showToast('Database ' + sourceLabel + ' masih kosong. Klik "Push Cloud" di menu Pengaturan untuk mengunggah data awal.', 'warn');
                 }
                 return;
             }
-            erpData.companies = Array.isArray(data.companies) ? data.companies : [];
-            erpData.customers = Array.isArray(data.customers) ? data.customers : [];
-            erpData.products = Array.isArray(data.products) ? data.products : [];
-            erpData.purchaseOrders = Array.isArray(data.purchaseOrders) ? data.purchaseOrders : [];
-            erpData.supplierPurchases = Array.isArray(data.supplierPurchases) ? data.supplierPurchases : [];
-            erpData.invoices = Array.isArray(data.invoices) ? data.invoices : [];
-            erpData.expenses = Array.isArray(data.expenses) ? data.expenses : [];
-            erpData.deliveries = Array.isArray(data.deliveries) ? data.deliveries : [];
-            erpData.users = normalizeUsers(data.users);
+            const normalized = normalizeERPState(data, {
+                companies: [], customers: [], products: [], purchaseOrders: [],
+                supplierPurchases: [], invoices: [], expenses: [], deliveries: [],
+                users: getDefaultState().users
+            });
+            erpData.companies = normalized.companies;
+            erpData.customers = normalized.customers;
+            erpData.products = normalized.products;
+            erpData.purchaseOrders = normalized.purchaseOrders;
+            erpData.supplierPurchases = normalized.supplierPurchases;
+            erpData.invoices = normalized.invoices;
+            erpData.expenses = normalized.expenses;
+            erpData.deliveries = normalized.deliveries;
+            erpData.users = normalized.users;
             syncMasterProductsFromAllTransactions(false);
             const healed = syncRelatedDataWithPurchaseOrders();
             saveLocalState();
@@ -1343,14 +1706,15 @@
 
         function loadFromSpreadsheet(manualTrigger) {
             const reqSeq = localMutationSeq;
-            // Prioritas 1: Cloud REST API (untuk deployment GitHub + Vercel)
+            const sourceLabel = getCloudSourceLabel();
+            // Prioritas 1: Cloud REST API / Supabase SQL (untuk deployment GitHub + Vercel)
             if (isCloudApiConfigured()) {
                 if (!navigator.onLine) {
                     setSyncBadge('Mode Offline (Data Lokal)');
                     if (manualTrigger) showToast('Perangkat sedang offline, menampilkan data lokal', 'warn');
                     return;
                 }
-                setSyncBadge('Menyinkronkan Cloud API...');
+                setSyncBadge('Menyinkronkan ' + sourceLabel + '...');
                 callCloudApi('getData')
                     .then(function (data) {
                         if (reqSeq !== localMutationSeq) {
@@ -1358,15 +1722,15 @@
                             return;
                         }
                         if (data && data.ok) {
-                            applyRemoteERPData(data, manualTrigger, 'Cloud API');
+                            applyRemoteERPData(data, manualTrigger, sourceLabel);
                         } else {
-                            setSyncBadge('Gagal baca Cloud API');
-                            if (manualTrigger) showToast((data && data.error) || 'Gagal membaca data dari Cloud API', 'error');
+                            setSyncBadge('Gagal baca ' + sourceLabel);
+                            if (manualTrigger) showToast((data && data.error) || ('Gagal membaca data dari ' + sourceLabel), 'error');
                         }
                     })
                     .catch(function (err) {
-                        setSyncBadge('Cloud API tidak terjangkau');
-                        if (manualTrigger) showToast('Gagal sinkron Cloud: ' + (err && err.message ? err.message : err), 'error');
+                        setSyncBadge(sourceLabel + ' tidak terjangkau');
+                        if (manualTrigger) showToast('Gagal sinkron ' + sourceLabel + ': ' + (err && err.message ? err.message : err), 'error');
                     });
                 return;
             }
@@ -1481,20 +1845,24 @@
             const nameClean = String(payload.name || '').trim();
             if (!nameClean) return;
             const codeClean = String(payload.code || '').trim();
-            const keyName = nameClean.toLowerCase();
+            const keyName = normProductMatchKey(nameClean);
+            const keyCode = codeClean.toLowerCase();
+            const sellNum = parseFlexibleNumber(payload.sellPrice);
+            const buyNum = parseFlexibleNumber(payload.buyPrice);
+
             const existing = erpData.products.find(function (p) {
-                return (codeClean && p.code && String(p.code).trim().toLowerCase() === codeClean.toLowerCase()) ||
-                    String(p.name || '').trim().toLowerCase() === keyName;
+                return (keyCode && p.code && String(p.code).trim().toLowerCase() === keyCode) ||
+                    normProductMatchKey(p.name) === keyName;
             });
 
             if (existing) {
-                if (codeClean && !existing.code) existing.code = codeClean;
+                if (codeClean && (!existing.code || /^PRD-\d+$/i.test(existing.code))) existing.code = codeClean;
                 if (payload.category) existing.category = payload.category;
                 if (payload.spec && payload.spec !== '--') existing.spec = payload.spec;
-                if (payload.uom) existing.uom = payload.uom;
+                if (payload.uom) existing.uom = String(payload.uom).trim().toUpperCase();
                 if (payload.supplier && String(payload.supplier).trim() !== '') existing.supplier = String(payload.supplier).trim();
-                if (payload.sellPrice !== undefined && Number(payload.sellPrice) > 0) existing.sellPrice = Number(payload.sellPrice);
-                if (payload.buyPrice !== undefined && Number(payload.buyPrice) > 0) existing.buyPrice = Number(payload.buyPrice);
+                if (sellNum > 0) existing.sellPrice = sellNum;
+                if (buyNum > 0) existing.buyPrice = buyNum;
             } else {
                 erpData.products.push({
                     id: uid('PRD'),
@@ -1502,20 +1870,119 @@
                     name: nameClean,
                     category: payload.category || 'Consumable & Umum',
                     spec: payload.spec || '--',
-                    uom: payload.uom || 'PCS',
+                    uom: String(payload.uom || 'PCS').trim().toUpperCase(),
                     supplier: payload.supplier || '',
-                    buyPrice: Number(payload.buyPrice || 0),
-                    sellPrice: Number(payload.sellPrice || 0)
+                    buyPrice: buyNum > 0 ? buyNum : 0,
+                    sellPrice: sellNum > 0 ? sellNum : 0
                 });
             }
         }
 
+        function findHistoricalPriceForProduct(name, code, excludePoId) {
+            const nameKey = normProductMatchKey(name);
+            const codeKey = String(code || '').trim().toLowerCase();
+            if (!nameKey && !codeKey) return null;
+
+            let matchedProd = erpData.products.find(function (p) {
+                const pCode = String(p.code || '').trim().toLowerCase();
+                const pName = normProductMatchKey(p.name);
+                return (codeKey && pCode && pCode === codeKey) || (nameKey && pName && pName === nameKey);
+            }) || null;
+
+            let sellPrice = matchedProd ? parseFlexibleNumber(matchedProd.sellPrice) : 0;
+            let buyPrice = matchedProd ? parseFlexibleNumber(matchedProd.buyPrice) : 0;
+            let sourceSell = sellPrice > 0 ? 'Master Produk' : '';
+            let sourceBuy = buyPrice > 0 ? 'Master Produk' : '';
+            let resName = matchedProd ? matchedProd.name : String(name || '').trim();
+            let resCode = matchedProd ? matchedProd.code : String(code || '').trim();
+            let resCategory = matchedProd ? matchedProd.category : '';
+            let resSpec = matchedProd ? matchedProd.spec : '';
+            let resUom = matchedProd ? matchedProd.uom : '';
+            let resSupplier = matchedProd ? matchedProd.supplier : '';
+
+            // Fallback ke riwayat PO Pelanggan (urut tanggal terbaru lebih dulu)
+            const sortedPOs = (erpData.purchaseOrders || []).slice().sort(function (a, b) {
+                return String(b.poDate || '').localeCompare(String(a.poDate || ''));
+            });
+            const orderedPOs = sortedPOs.filter(function (po) {
+                return !excludePoId || normId(po.id) !== normId(excludePoId);
+            });
+
+            orderedPOs.forEach(function (po) {
+                if (matchedProd && sellPrice > 0 && buyPrice > 0) return;
+                const items = safeParseArrayField(po.items);
+                for (let i = 0; i < items.length; i++) {
+                    const it = normalizePOItemRecord(items[i]);
+                    const itCode = String(it.materialCode || '').trim().toLowerCase();
+                    const itName = normProductMatchKey(it.name);
+                    const isMatch = (codeKey && itCode && itCode === codeKey) || (nameKey && itName && itName === nameKey);
+                    if (!isMatch) continue;
+                    if (!matchedProd) {
+                        matchedProd = it;
+                        if (!resName) resName = it.name;
+                        if (!resCode) resCode = it.materialCode;
+                        if (!resCategory) resCategory = it.category;
+                        if (!resSpec) resSpec = it.spec;
+                        if (!resUom) resUom = it.uom;
+                    }
+                    if (sellPrice <= 0 && it.sellPrice > 0) {
+                        sellPrice = it.sellPrice;
+                        sourceSell = 'PO ' + (po.poNumber || 'Lama');
+                    }
+                    if (buyPrice <= 0 && it.buyPrice > 0) {
+                        buyPrice = it.buyPrice;
+                        sourceBuy = 'PO ' + (po.poNumber || 'Lama');
+                    }
+                }
+            });
+
+            // Fallback harga beli (HPP) dari riwayat PO Supplier
+            if (buyPrice <= 0) {
+                (erpData.supplierPurchases || []).forEach(function (sp) {
+                    if (buyPrice > 0) return;
+                    const details = safeParseArrayField(sp.itemsDetail);
+                    for (let i = 0; i < details.length; i++) {
+                        const d = details[i];
+                        if (nameKey && normProductMatchKey(d.name) === nameKey) {
+                            const bp = parseFlexibleNumber(d.buyPrice);
+                            if (bp > 0) {
+                                buyPrice = bp;
+                                sourceBuy = 'SPO ' + (sp.supPoNum || 'Supplier');
+                                if (!resSupplier && sp.supplier) resSupplier = sp.supplier;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+
+            if (!matchedProd && sellPrice <= 0 && buyPrice <= 0) return null;
+
+            return {
+                name: resName,
+                code: resCode,
+                category: resCategory || PRODUCT_CATEGORIES[0],
+                spec: resSpec || '--',
+                uom: resUom || 'PCS',
+                supplier: resSupplier,
+                sellPrice: sellPrice,
+                buyPrice: buyPrice,
+                sourceSell: sourceSell,
+                sourceBuy: sourceBuy
+            };
+        }
+
         function syncMasterProductsFromAllTransactions(notify) {
-            (erpData.purchaseOrders || []).forEach(function (po) {
-                (po.items || []).forEach(function (it) {
+            // Urutkan PO dari yang terlama ke terbaru agar harga terakhir (terbaru) menjadi acuan utama
+            const sortedAsc = (erpData.purchaseOrders || []).slice().sort(function (a, b) {
+                return String(a.poDate || '').localeCompare(String(b.poDate || ''));
+            });
+            sortedAsc.forEach(function (po) {
+                safeParseArrayField(po.items).forEach(function (rawIt) {
+                    const it = normalizePOItemRecord(rawIt);
                     const matchedSup = (erpData.supplierPurchases || []).find(function (sp) {
                         return isRecordLinkedToPO(sp, po, 'customerPoNum') &&
-                            String(sp.itemsSummary || '').toLowerCase().includes(String(it.name || '').toLowerCase());
+                            normProductMatchKey(sp.itemsSummary).includes(normProductMatchKey(it.name));
                     });
                     upsertMasterProduct({
                         code: it.materialCode,
@@ -1523,16 +1990,29 @@
                         category: it.category,
                         spec: it.spec,
                         uom: it.uom,
-                        sellPrice: Number(it.sellPrice || 0),
-                        buyPrice: Number(it.buyPrice || 0),
+                        sellPrice: parseFlexibleNumber(it.sellPrice),
+                        buyPrice: parseFlexibleNumber(it.buyPrice),
                         supplier: matchedSup ? matchedSup.supplier : ''
                     });
+                });
+            });
+            // Lengkapi harga beli & supplier dari itemsDetail PO Supplier
+            (erpData.supplierPurchases || []).forEach(function (sp) {
+                safeParseArrayField(sp.itemsDetail).forEach(function (det) {
+                    const bp = parseFlexibleNumber(det.buyPrice);
+                    if (det.name && bp > 0) {
+                        upsertMasterProduct({
+                            name: det.name,
+                            buyPrice: bp,
+                            supplier: sp.supplier || ''
+                        });
+                    }
                 });
             });
             if (notify) {
                 syncToSpreadsheet(true);
                 renderActiveTab();
-                showToast('Master Produk tersinkron otomatis dari PO Pelanggan & PO Supplier');
+                showToast('Master Produk & harga lama tersinkron otomatis dari PO Pelanggan & PO Supplier');
             }
         }
 
@@ -2860,8 +3340,8 @@
                 <div><label class="block text-xs font-bold text-slate-700 mb-1">Kategori</label><select id="prd-cat" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">${PRODUCT_CATEGORIES.map(function (c) { return '<option value="' + escHtml(c) + '"' + (p.category === c ? ' selected' : '') + '>' + escHtml(c) + '</option>'; }).join('')}</select></div>
                 <div><label class="block text-xs font-bold text-slate-700 mb-1">Spesifikasi</label><input id="prd-spec" value="${escHtml(p.spec || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"></div>
                 <div class="sm:col-span-2"><label class="block text-xs font-bold text-slate-700 mb-1">Nama Supplier</label><input id="prd-supplier" value="${escHtml(p.supplier || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"></div>
-                <div><label class="block text-xs font-bold text-slate-700 mb-1">Harga Beli Supplier (HPP)</label><input type="number" id="prd-buy" value="${Number(p.buyPrice || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"></div>
-                <div><label class="block text-xs font-bold text-slate-700 mb-1">Harga Jual PO Pelanggan</label><input type="number" id="prd-sell" value="${Number(p.sellPrice || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"></div>
+                <div><label class="block text-xs font-bold text-slate-700 mb-1">Harga Beli Supplier (HPP)</label><input type="text" inputmode="numeric" id="prd-buy" value="${escHtml(rupiahInputInitial(p.buyPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm text-right font-bold"></div>
+                <div><label class="block text-xs font-bold text-slate-700 mb-1">Harga Jual PO Pelanggan</label><input type="text" inputmode="numeric" id="prd-sell" value="${escHtml(rupiahInputInitial(p.sellPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm text-right font-bold"></div>
             </div>`;
             openAppModal(id ? 'Edit Produk' : 'Tambah Produk', body,
                 `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
@@ -2879,8 +3359,8 @@
                 spec: document.getElementById('prd-spec').value.trim() || '--',
                 uom: document.getElementById('prd-uom').value,
                 supplier: document.getElementById('prd-supplier').value.trim(),
-                buyPrice: Number(document.getElementById('prd-buy').value || 0),
-                sellPrice: Number(document.getElementById('prd-sell').value || 0)
+                buyPrice: parseRupiahInput(document.getElementById('prd-buy').value),
+                sellPrice: parseRupiahInput(document.getElementById('prd-sell').value)
             };
             if (id) {
                 const idx = erpData.products.findIndex(function (x) { return normId(x.id) === normId(id); });
@@ -2994,14 +3474,16 @@
                                         </tr>
                                     </thead>
                                     <tbody class="divide-y divide-slate-100">
-                                        ${(po.items || []).map(function (it) {
+                                        ${safeParseArrayField(po.items).map(function (rawIt) {
+                                            const it = normalizePOItemRecord(rawIt);
+                                            const rowSub = Math.max(0, it.qty * it.sellPrice - it.discount);
                                             return `<tr>
                                                 <td class="px-4 py-2.5 font-semibold text-slate-800">${escHtml(it.name)} <span class="text-[10px] text-slate-400 font-normal">(${escHtml(it.materialCode || it.spec || '-')})</span></td>
-                                                <td class="px-4 py-2.5 text-center font-bold">${Number(it.qty)} ${escHtml(it.uom || 'PCS')}</td>
-                                                <td class="px-4 py-2.5 text-center font-bold text-blue-700">${Number(it.purchasedQty || 0)}</td>
-                                                <td class="px-4 py-2.5 text-center font-bold text-emerald-700">${Number(it.deliveredQty || 0)}</td>
-                                                <td class="px-4 py-2.5 text-right whitespace-nowrap">${fmtRp(it.sellPrice)}</td>
-                                                <td class="px-4 py-2.5 text-right font-bold whitespace-nowrap">${fmtRp(Math.max(0, Number(it.qty) * Number(it.sellPrice) - Number(it.discount || 0)))}</td>
+                                                <td class="px-4 py-2.5 text-center font-bold">${it.qty} ${escHtml(it.uom || 'PCS')}</td>
+                                                <td class="px-4 py-2.5 text-center font-bold text-blue-700">${it.purchasedQty}</td>
+                                                <td class="px-4 py-2.5 text-center font-bold text-emerald-700">${it.deliveredQty}</td>
+                                                <td class="px-4 py-2.5 text-right whitespace-nowrap">${it.sellPrice > 0 ? fmtRp(it.sellPrice) : '<span class="text-amber-600 font-bold">Rp 0</span>'}</td>
+                                                <td class="px-4 py-2.5 text-right font-bold whitespace-nowrap">${fmtRp(rowSub)}</td>
                                             </tr>`;
                                         }).join('')}
                                     </tbody>
@@ -3021,9 +3503,22 @@
 
         function openPOModal(poId) {
             const existing = poId ? erpData.purchaseOrders.find(function (p) { return normId(p.id) === normId(poId); }) : null;
-            poModalItems = existing
-                ? existing.items.map(function (it) { return Object.assign({}, it); })
-                : [{ id: uid('IT'), name: '', materialCode: '', category: PRODUCT_CATEGORIES[0], spec: '--', prNo: '', qty: 1, purchasedQty: 0, deliveredQty: 0, uom: 'PCS', buyPrice: 0, sellPrice: 0, discount: 0, ready: false }];
+            editingPoId = existing ? existing.id : null;
+
+            const existingItems = existing ? safeParseArrayField(existing.items) : [];
+            poModalItems = existingItems.length > 0
+                ? existingItems.map(function (rawIt, idx) {
+                    const it = normalizePOItemRecord(rawIt, idx);
+                    const found = findHistoricalPriceForProduct(it.name, it.materialCode, existing.id);
+                    it._lastMatchedKey = normProductMatchKey(it.name);
+                    it._priceSource = it.sellPrice > 0 ? 'Data PO' : '';
+                    it._buySource = it.buyPrice > 0 ? 'Data PO' : '';
+                    it._suggestedSell = found ? found.sellPrice : 0;
+                    it._suggestedSellSrc = found ? found.sourceSell : '';
+                    it._suggestedBuy = found ? found.buyPrice : 0;
+                    return it;
+                })
+                : [{ id: uid('IT'), name: '', materialCode: '', category: PRODUCT_CATEGORIES[0], spec: '--', prNo: '', qty: 1, purchasedQty: 0, deliveredQty: 0, uom: 'PCS', buyPrice: 0, sellPrice: 0, discount: 0, ready: false, _lastMatchedKey: '', _priceSource: '', _buySource: '', _suggestedSell: 0, _suggestedSellSrc: '', _suggestedBuy: 0 }];
 
             const defaultCompId = existing
                 ? existing.companyId
@@ -3032,9 +3527,10 @@
             const custOptions = erpData.customers.map(function (c) {
                 return `<option value="${escHtml(c.id)}"${existing && normId(existing.customerId) === normId(c.id) ? ' selected' : ''}>${escHtml(c.name)}</option>`;
             }).join('');
-            const prdDataList = `<datalist id="master-products-datalist">${erpData.products.map(function (p) { return `<option value="${escHtml(p.name)}">`; }).join('')}</datalist>`;
+            const prdDataList = `<datalist id="master-products-datalist">${erpData.products.map(function (p) { return `<option value="${escHtml(p.name)}">${escHtml((p.code || '') + (p.sellPrice > 0 ? ' • ' + fmtRp(p.sellPrice) : ''))}</option>`; }).join('')}</datalist>` +
+                `<datalist id="master-codes-datalist">${erpData.products.filter(function (p) { return p.code; }).map(function (p) { return `<option value="${escHtml(p.code)}">${escHtml(p.name + (p.sellPrice > 0 ? ' • ' + fmtRp(p.sellPrice) : ''))}</option>`; }).join('')}</datalist>`;
             const currentPayStatus = existing ? (existing.paymentStatus || 'Hutang') : 'Hutang';
-            const currentDpAmount = existing ? Number(existing.dpAmount || 0) : 0;
+            const currentDpAmount = existing ? parseFlexibleNumber(existing.dpAmount) : 0;
 
             const body = `
                 ${prdDataList}
@@ -3069,7 +3565,7 @@
                     </div>
                     <div id="po-dp-wrapper" class="${currentPayStatus === 'DP' ? '' : 'hidden'}">
                         <label class="block text-xs font-bold text-blue-700 mb-1">Nominal DP (Rp)</label>
-                        <input type="number" min="0" id="po-dp-amount" value="${currentDpAmount}" class="w-full px-3 py-2 rounded-xl border border-blue-300 bg-blue-50/40 text-xs font-bold">
+                        <input type="text" inputmode="numeric" id="po-dp-amount" value="${escHtml(rupiahInputInitial(currentDpAmount))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-blue-300 bg-blue-50/40 text-xs text-right font-bold">
                     </div>
                     <div>
                         <label class="block text-xs font-bold text-slate-700 mb-1">Termin Pembayaran</label>
@@ -3086,9 +3582,12 @@
                 </div>
 
                 <div class="pt-2">
-                    <div class="flex items-center justify-between mb-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <h4 class="text-xs font-extrabold text-slate-800">Daftar Item Barang PO</h4>
-                        <button type="button" onclick="addPOItemRow()" class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold cursor-pointer"><i class="fa-solid fa-plus mr-1"></i> Tambah Baris</button>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" onclick="fillAllOldPricesInPOModal()" class="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold cursor-pointer" title="Ambil otomatis harga jual & HPP lama dari Master Produk / Riwayat PO"><i class="fa-solid fa-clock-rotate-left mr-1"></i> Panggil Harga Lama</button>
+                            <button type="button" onclick="addPOItemRow()" class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold cursor-pointer"><i class="fa-solid fa-plus mr-1"></i> Tambah Baris</button>
+                        </div>
                     </div>
                     <div id="po-modal-items-container" class="space-y-2"></div>
                 </div>
@@ -3117,30 +3616,40 @@
             const box = document.getElementById('po-modal-items-container');
             if (!box) return;
             box.innerHTML = poModalItems.map(function (it, idx) {
-                return `<div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                const sellVal = parseFlexibleNumber(it.sellPrice);
+                const buyVal = parseFlexibleNumber(it.buyPrice);
+                const sugSell = parseFlexibleNumber(it._suggestedSell);
+                const hintHtml = sellVal > 0 && it._priceSource
+                    ? `<div class="text-[10px] font-semibold text-emerald-700 mt-1 truncate" title="${escHtml(it._priceSource)}"><i class="fa-solid fa-check-circle mr-0.5"></i> ${escHtml(it._priceSource)}${buyVal > 0 ? ' &bull; HPP ' + fmtRp(buyVal) : ''}</div>`
+                    : (sugSell > 0
+                        ? `<button type="button" onclick="applyOldPriceToPOItem(${idx}, true)" class="text-[10px] font-bold text-blue-700 hover:underline mt-1 cursor-pointer"><i class="fa-solid fa-clock-rotate-left mr-0.5"></i> Ambil harga lama: ${fmtRp(sugSell)}</button>`
+                        : '');
+                return `<div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
                     <div class="sm:col-span-4">
                         <label class="block text-[10px] font-bold text-slate-500 mb-1">Nama Barang *</label>
-                        <input list="master-products-datalist" value="${escHtml(it.name)}" onchange="onPOItemNameChange(${idx}, this.value)" oninput="poModalItems[${idx}].name=this.value" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white" placeholder="Ketik / pilih produk">
+                        <input id="po-item-name-${idx}" list="master-products-datalist" value="${escHtml(it.name)}" oninput="onPOItemNameInput(${idx}, this.value)" onchange="onPOItemNameChange(${idx}, this.value)" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white" placeholder="Ketik / pilih produk">
                     </div>
                     <div class="sm:col-span-2">
                         <label class="block text-[10px] font-bold text-slate-500 mb-1">Kode Material</label>
-                        <input value="${escHtml(it.materialCode || '')}" oninput="poModalItems[${idx}].materialCode=this.value" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white">
+                        <input id="po-item-code-${idx}" list="master-codes-datalist" value="${escHtml(it.materialCode || '')}" oninput="poModalItems[${idx}].materialCode=this.value" onchange="onPOItemCodeChange(${idx}, this.value)" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white" placeholder="Kode">
                     </div>
                     <div class="sm:col-span-1">
                         <label class="block text-[10px] font-bold text-slate-500 mb-1">Qty</label>
-                        <input type="number" min="1" value="${Number(it.qty || 1)}" oninput="poModalItems[${idx}].qty=Number(this.value||0); updatePOModalSummary();" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white text-center font-bold">
+                        <input type="number" min="1" value="${parseFlexibleNumber(it.qty) || 1}" oninput="poModalItems[${idx}].qty=Number(this.value||0); updatePOModalSummary();" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white text-center font-bold">
                     </div>
                     <div class="sm:col-span-2">
                         <label class="block text-[10px] font-bold text-slate-500 mb-1">Satuan</label>
-                        <select onchange="poModalItems[${idx}].uom=this.value" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white">
+                        <select id="po-item-uom-${idx}" onchange="poModalItems[${idx}].uom=this.value" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white">
                             ${UOM_LIST.map(function (u) { return '<option value="' + u + '"' + ((it.uom || 'PCS') === u ? ' selected' : '') + '>' + u + '</option>'; }).join('')}
                         </select>
                     </div>
                     <div class="sm:col-span-2">
                         <label class="block text-[10px] font-bold text-slate-500 mb-1">Harga Jual (Rp)</label>
-                        <input type="number" min="0" value="${Number(it.sellPrice || 0)}" oninput="poModalItems[${idx}].sellPrice=Number(this.value||0); updatePOModalSummary();" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white text-right font-bold">
+                        <input id="po-item-sell-${idx}" type="text" inputmode="numeric" value="${escHtml(rupiahInputInitial(sellVal))}" oninput="onRupiahInputMask(this, true); poModalItems[${idx}].sellPrice=parseRupiahInput(this.value); poModalItems[${idx}]._priceSource=''; updatePOModalSummary();" placeholder="0" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white text-right font-bold">
+                        <div id="po-item-hint-${idx}">${hintHtml}</div>
                     </div>
-                    <div class="sm:col-span-1 flex justify-end">
+                    <div class="sm:col-span-1 flex justify-end sm:pt-5 gap-1">
+                        <button type="button" onclick="applyOldPriceToPOItem(${idx}, true)" class="p-2 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 text-xs cursor-pointer" title="Ambil Harga Lama"><i class="fa-solid fa-clock-rotate-left"></i></button>
                         <button type="button" onclick="removePOItemRow(${idx})" class="p-2 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs cursor-pointer" title="Hapus baris"><i class="fa-solid fa-trash"></i></button>
                     </div>
                 </div>`;
@@ -3148,22 +3657,141 @@
             updatePOModalSummary();
         }
 
-        function onPOItemNameChange(idx, val) {
-            poModalItems[idx].name = val;
-            const found = erpData.products.find(function (p) { return String(p.name).toLowerCase() === String(val).trim().toLowerCase(); });
-            if (found) {
-                poModalItems[idx].materialCode = found.code || poModalItems[idx].materialCode;
-                poModalItems[idx].category = found.category || poModalItems[idx].category;
-                poModalItems[idx].spec = found.spec || poModalItems[idx].spec;
-                poModalItems[idx].uom = found.uom || poModalItems[idx].uom;
-                if (!poModalItems[idx].buyPrice) poModalItems[idx].buyPrice = Number(found.buyPrice || 0);
-                if (!poModalItems[idx].sellPrice) poModalItems[idx].sellPrice = Number(found.sellPrice || 0);
+        function applyFoundPriceToRow(idx, found, forceOverwrite, updateDomOnly) {
+            const it = poModalItems[idx];
+            if (!it || !found) return false;
+            const newKey = normProductMatchKey(found.name || it.name);
+            const switchedProduct = Boolean(newKey && it._lastMatchedKey && it._lastMatchedKey !== newKey);
+            let changed = false;
+
+            if (found.name && (!it.name || updateDomOnly !== true)) {
+                it.name = found.name;
+            }
+            if (found.code && (forceOverwrite || switchedProduct || !it.materialCode)) {
+                it.materialCode = found.code;
+                changed = true;
+            }
+            if (found.category && (switchedProduct || !it.category)) it.category = found.category;
+            if (found.spec && found.spec !== '--' && (switchedProduct || !it.spec || it.spec === '--')) it.spec = found.spec;
+            if (found.uom && (forceOverwrite || switchedProduct || !it.uom || it.uom === 'PCS')) {
+                it.uom = found.uom;
+                changed = true;
+            }
+            if (found.buyPrice > 0 && (forceOverwrite || switchedProduct || parseFlexibleNumber(it.buyPrice) <= 0)) {
+                it.buyPrice = found.buyPrice;
+                it._buySource = found.sourceBuy || 'Harga Lama';
+                changed = true;
+            }
+            if (found.sellPrice > 0 && (forceOverwrite || switchedProduct || parseFlexibleNumber(it.sellPrice) <= 0)) {
+                it.sellPrice = found.sellPrice;
+                it._priceSource = found.sourceSell || 'Harga Lama';
+                changed = true;
+            }
+            it._lastMatchedKey = newKey;
+            it._suggestedSell = found.sellPrice || 0;
+            it._suggestedSellSrc = found.sourceSell || '';
+            it._suggestedBuy = found.buyPrice || 0;
+
+            if (updateDomOnly) {
+                const codeEl = document.getElementById('po-item-code-' + idx);
+                const uomEl = document.getElementById('po-item-uom-' + idx);
+                const sellEl = document.getElementById('po-item-sell-' + idx);
+                const hintEl = document.getElementById('po-item-hint-' + idx);
+                if (codeEl && it.materialCode) codeEl.value = it.materialCode;
+                if (uomEl && it.uom) uomEl.value = it.uom;
+                if (sellEl && parseFlexibleNumber(it.sellPrice) > 0) sellEl.value = rupiahInputInitial(it.sellPrice);
+                if (hintEl) {
+                    hintEl.innerHTML = parseFlexibleNumber(it.sellPrice) > 0 && it._priceSource
+                        ? `<div class="text-[10px] font-semibold text-emerald-700 mt-1 truncate"><i class="fa-solid fa-check-circle mr-0.5"></i> ${escHtml(it._priceSource)}${it.buyPrice > 0 ? ' &bull; HPP ' + fmtRp(it.buyPrice) : ''}</div>`
+                        : '';
+                }
+                updatePOModalSummary();
+            } else {
                 renderPOItemRows();
+            }
+            return changed;
+        }
+
+        // Menangani pemilihan dari <datalist> di desktop/mobile tanpa menghilangkan fokus ketik
+        function onPOItemNameInput(idx, val) {
+            const it = poModalItems[idx];
+            if (!it) return;
+            it.name = val;
+            const key = normProductMatchKey(val);
+            if (!key || key === it._lastMatchedKey) return;
+            const exactProd = erpData.products.find(function (p) { return normProductMatchKey(p.name) === key; });
+            if (exactProd) {
+                const found = findHistoricalPriceForProduct(exactProd.name, exactProd.code, editingPoId);
+                if (found) applyFoundPriceToRow(idx, found, false, true);
             }
         }
 
+        function onPOItemNameChange(idx, val) {
+            const it = poModalItems[idx];
+            if (!it) return;
+            it.name = val;
+            const found = findHistoricalPriceForProduct(val, '', editingPoId);
+            if (found) {
+                const changed = applyFoundPriceToRow(idx, found, false, false);
+                if (changed && found.sellPrice > 0) {
+                    showToast('Harga lama dipanggil dari ' + (found.sourceSell || 'Master Produk') + ': ' + fmtRp(found.sellPrice));
+                }
+            }
+        }
+
+        function onPOItemCodeChange(idx, val) {
+            const it = poModalItems[idx];
+            if (!it) return;
+            it.materialCode = val;
+            const found = findHistoricalPriceForProduct('', val, editingPoId);
+            if (found) {
+                const changed = applyFoundPriceToRow(idx, found, false, false);
+                if (changed && found.sellPrice > 0) {
+                    showToast('Produk & harga lama ditemukan: ' + found.name + ' (' + fmtRp(found.sellPrice) + ')');
+                }
+            }
+        }
+
+        function applyOldPriceToPOItem(idx, forceOverwrite) {
+            const it = poModalItems[idx];
+            if (!it) return;
+            const found = findHistoricalPriceForProduct(it.name, it.materialCode, editingPoId);
+            if (!found || (found.sellPrice <= 0 && found.buyPrice <= 0)) {
+                showToast('Belum ada riwayat harga lama untuk barang ini', 'warn');
+                return;
+            }
+            applyFoundPriceToRow(idx, found, Boolean(forceOverwrite), false);
+            showToast('Harga lama diterapkan (' + (found.sourceSell || found.sourceBuy || 'Master Produk') + ')');
+        }
+
+        function fillAllOldPricesInPOModal() {
+            let updatedCount = 0;
+            poModalItems.forEach(function (it, idx) {
+                if (!it.name && !it.materialCode) return;
+                const found = findHistoricalPriceForProduct(it.name, it.materialCode, editingPoId);
+                if (found && (found.sellPrice > 0 || found.buyPrice > 0)) {
+                    const beforeSell = parseFlexibleNumber(it.sellPrice);
+                    const beforeBuy = parseFlexibleNumber(it.buyPrice);
+                    if (found.sellPrice > 0) {
+                        it.sellPrice = found.sellPrice;
+                        it._priceSource = found.sourceSell || 'Harga Lama';
+                    }
+                    if (found.buyPrice > 0) {
+                        it.buyPrice = found.buyPrice;
+                        it._buySource = found.sourceBuy || 'Harga Lama';
+                    }
+                    if (found.code && !it.materialCode) it.materialCode = found.code;
+                    if (found.uom && (!it.uom || it.uom === 'PCS')) it.uom = found.uom;
+                    if (it.sellPrice !== beforeSell || it.buyPrice !== beforeBuy) updatedCount++;
+                }
+            });
+            renderPOItemRows();
+            if (updatedCount > 0) showToast(updatedCount + ' item berhasil diperbarui dari harga lama');
+            else showToast('Semua harga lama sudah sesuai atau belum tersedia di Master Produk / Riwayat PO', 'warn');
+        }
+
         function addPOItemRow() {
-            poModalItems.push({ id: uid('IT'), name: '', materialCode: '', category: PRODUCT_CATEGORIES[0], spec: '--', prNo: '', qty: 1, purchasedQty: 0, deliveredQty: 0, uom: 'PCS', buyPrice: 0, sellPrice: 0, discount: 0, ready: false });
+            poModalItems.push({ id: uid('IT'), name: '', materialCode: '', category: PRODUCT_CATEGORIES[0], spec: '--', prNo: '', qty: 1, purchasedQty: 0, deliveredQty: 0, uom: 'PCS', buyPrice: 0, sellPrice: 0, discount: 0, ready: false, _lastMatchedKey: '', _priceSource: '', _buySource: '', _suggestedSell: 0, _suggestedSellSrc: '', _suggestedBuy: 0 });
             renderPOItemRows();
         }
 
@@ -3174,8 +3802,8 @@
         }
 
         function updatePOModalSummary() {
-            const vatRate = Number((document.getElementById('po-vat') || {}).value || 0);
-            const sub = poModalItems.reduce(function (s, it) { return s + (Number(it.qty || 0) * Number(it.sellPrice || 0)); }, 0);
+            const vatRate = parseFlexibleNumber((document.getElementById('po-vat') || {}).value);
+            const sub = poModalItems.reduce(function (s, it) { return s + (parseFlexibleNumber(it.qty) * parseFlexibleNumber(it.sellPrice)); }, 0);
             const grand = sub + Math.round(sub * vatRate / 100);
             const el = document.getElementById('po-modal-grand-total');
             if (el) el.textContent = fmtRp(grand);
@@ -3199,15 +3827,26 @@
             const companyId = document.getElementById('po-company').value;
             const customerId = document.getElementById('po-customer').value;
             const paymentStatus = (document.getElementById('po-pay-status') || {}).value || 'Hutang';
-            const dpAmount = paymentStatus === 'DP' ? Number((document.getElementById('po-dp-amount') || {}).value || 0) : 0;
-            const validItems = poModalItems.filter(function (it) { return String(it.name || '').trim() !== '' && Number(it.qty) > 0; });
+            const dpAmount = paymentStatus === 'DP' ? parseRupiahInput((document.getElementById('po-dp-amount') || {}).value) : 0;
+            const validItems = poModalItems
+                .filter(function (it) { return String(it.name || '').trim() !== '' && parseFlexibleNumber(it.qty) > 0; })
+                .map(function (it) {
+                    const clean = normalizePOItemRecord(it);
+                    delete clean._lastMatchedKey;
+                    delete clean._priceSource;
+                    delete clean._buySource;
+                    delete clean._suggestedSell;
+                    delete clean._suggestedSellSrc;
+                    delete clean._suggestedBuy;
+                    return clean;
+                });
             if (!poNumber || !companyId || !customerId) { showToast('Nomor PO, Perusahaan, dan Pelanggan wajib diisi', 'error'); return; }
             if (validItems.length === 0) { showToast('Isi minimal 1 item barang dengan nama & qty valid', 'error'); return; }
 
             validItems.forEach(function (it) {
                 upsertMasterProduct({
                     code: it.materialCode, name: it.name, category: it.category,
-                    spec: it.spec, uom: it.uom, sellPrice: Number(it.sellPrice || 0)
+                    spec: it.spec, uom: it.uom, sellPrice: it.sellPrice, buyPrice: it.buyPrice
                 });
             });
 
@@ -3360,7 +3999,7 @@
                                             <td class="px-3 py-2.5 text-center font-bold text-blue-700">${Number(it.purchasedQty || 0)}</td>
                                             <td class="px-3 py-2.5 text-center font-bold text-amber-700">${sisa}</td>
                                             <td class="px-3 py-2.5 text-center"><input type="number" min="0" max="${sisa}" id="sup-qty-${idx}" value="${sisa}" class="w-20 px-2 py-1 rounded-lg border border-slate-300 text-center font-bold text-xs"></td>
-                                            <td class="px-3 py-2.5 text-right"><input type="number" min="0" id="sup-price-${idx}" value="${Number(it.buyPrice || 0)}" class="w-32 px-2 py-1 rounded-lg border border-slate-300 text-right font-bold text-xs"></td>
+                                            <td class="px-3 py-2.5 text-right"><input type="text" inputmode="numeric" id="sup-price-${idx}" value="${escHtml(rupiahInputInitial(it.buyPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-32 px-2 py-1 rounded-lg border border-slate-300 text-right font-bold text-xs"></td>
                                         </tr>`;
                                     }).join('')}
                                 </tbody>
@@ -3449,7 +4088,7 @@
             const itemsDetail = [];
             (po.items || []).forEach(function (it, idx) {
                 const qtyOrder = Number((document.getElementById('sup-qty-' + idx) || {}).value || 0);
-                const buyPrice = Number((document.getElementById('sup-price-' + idx) || {}).value || 0);
+                const buyPrice = parseRupiahInput((document.getElementById('sup-price-' + idx) || {}).value);
                 if (qtyOrder > 0) {
                     it.purchasedQty = Number(it.purchasedQty || 0) + qtyOrder;
                     if (buyPrice > 0) it.buyPrice = buyPrice;
@@ -3630,6 +4269,7 @@
                                         <th class="px-3 py-2.5 text-center">Sudah Kirim</th>
                                         <th class="px-3 py-2.5 text-center">Sisa PO</th>
                                         <th class="px-3 py-2.5 text-center">Qty Kirim Sekarang</th>
+                                        <th class="px-3 py-2.5 text-center">Aksi</th>
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y divide-slate-100">
@@ -3649,6 +4289,10 @@
                                             <td class="px-3 py-2.5 text-center font-bold text-emerald-700">${delQty}</td>
                                             <td class="px-3 py-2.5 text-center font-bold text-amber-700">${sisaPO}</td>
                                             <td class="px-3 py-2.5 text-center"><input type="number" min="0" max="${sisaPO}" id="kirim-qty-${idx}" value="${availFromSup}" class="w-24 px-2 py-1.5 rounded-lg border border-emerald-400 bg-emerald-50/40 text-center font-extrabold text-emerald-800 text-xs"></td>
+                                            <td class="px-3 py-2.5 text-center whitespace-nowrap">
+                                                <button type="button" onclick="openEditKirimItemModal('${escJsArg(currentPO.id)}', ${idx})" class="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold mr-1 cursor-pointer" title="Edit Item Pengiriman"><i class="fa-solid fa-pen"></i></button>
+                                                <button type="button" onclick="deleteKirimItem('${escJsArg(currentPO.id)}', ${idx})" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold cursor-pointer" title="Hapus Item Pengiriman"><i class="fa-solid fa-trash"></i></button>
+                                            </td>
                                         </tr>`;
                                     }).join('')}
                                 </tbody>
@@ -3691,7 +4335,9 @@
                                         </td>
                                         <td class="px-4 py-3 text-slate-600">${(d.items || []).map(function (x) { return escHtml(x.name) + ' (' + x.qtySent + ' ' + escHtml(x.uom) + ')'; }).join(', ')}</td>
                                         <td class="px-4 py-3 text-right whitespace-nowrap">
-                                            <button type="button" onclick="printSuratJalan('${escJsArg(d.id)}')" class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-[11px] cursor-pointer"><i class="fa-solid fa-print mr-1"></i> Surat Jalan</button>
+                                            <button type="button" onclick="printSuratJalan('${escJsArg(d.id)}')" class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-[11px] mr-1 cursor-pointer"><i class="fa-solid fa-print mr-1"></i> Surat Jalan</button>
+                                            <button type="button" onclick="openEditDeliveryModal('${escJsArg(d.id)}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-700 font-bold text-[11px] mr-1 cursor-pointer" title="Edit Pengiriman"><i class="fa-solid fa-pen"></i></button>
+                                            <button type="button" onclick="deleteDelivery('${escJsArg(d.id)}')" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-[11px] cursor-pointer" title="Hapus Pengiriman"><i class="fa-solid fa-trash"></i></button>
                                         </td>
                                     </tr>`;
                                 }).join('')}
@@ -3779,6 +4425,321 @@
             syncToSpreadsheet(false);
             renderKirimPOModule();
             showToast('Pengiriman dicatat & Surat Jalan ' + sjNumber + ' siap dicetak');
+        }
+
+        function recalcPODeliveryStatus(po) {
+            if (!po || !Array.isArray(po.items) || po.items.length === 0) {
+                if (po) {
+                    po.deliveryStatus = 'Belum Dikirim';
+                    po.status = 'Diproses';
+                }
+                return;
+            }
+            const allSent = po.items.every(function (it) {
+                return Number(it.qty || 0) > 0 && Number(it.deliveredQty || 0) >= Number(it.qty || 0);
+            });
+            const anySent = po.items.some(function (it) {
+                return Number(it.deliveredQty || 0) > 0;
+            });
+            if (allSent) {
+                po.deliveryStatus = 'Sudah Terkirim';
+                po.status = 'Sudah Terkirim';
+            } else if (anySent) {
+                po.deliveryStatus = 'Terkirim Sebagian';
+                po.status = 'Terkirim Sebagian';
+            } else {
+                po.deliveryStatus = 'Belum Dikirim';
+                po.status = 'Diproses';
+            }
+        }
+
+        function findPOItemForDeliveryItem(po, dit) {
+            if (!po || !Array.isArray(po.items) || !dit) return null;
+            const code = String(dit.materialCode || '').trim().toLowerCase();
+            if (code) {
+                const byCode = po.items.find(function (it) {
+                    return String(it.materialCode || '').trim().toLowerCase() === code;
+                });
+                if (byCode) return byCode;
+            }
+            const nm = String(dit.name || '').trim().toLowerCase();
+            if (nm) {
+                return po.items.find(function (it) {
+                    return String(it.name || '').trim().toLowerCase() === nm;
+                }) || null;
+            }
+            return null;
+        }
+
+        function openEditKirimItemModal(poId, itemIdx) {
+            const po = erpData.purchaseOrders.find(function (p) { return normId(p.id) === normId(poId); });
+            if (!po || !Array.isArray(po.items) || !po.items[itemIdx]) return;
+            const it = po.items[itemIdx];
+            const body = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Nama Barang *</label>
+                    <input id="ki-name" value="${escHtml(it.name || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Kode Material</label>
+                    <input id="ki-code" value="${escHtml(it.materialCode || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Satuan (UoM)</label>
+                    <select id="ki-uom" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white">
+                        ${UOM_LIST.map(function (u) { return '<option value="' + u + '"' + ((it.uom || 'PCS') === u ? ' selected' : '') + '>' + u + '</option>'; }).join('')}
+                    </select>
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Spesifikasi</label>
+                    <input id="ki-spec" value="${escHtml(it.spec || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Qty PO *</label>
+                    <input type="number" min="1" id="ki-qty" value="${Number(it.qty || 1)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs text-center font-bold">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-blue-700 mb-1">Hasil PO Supplier</label>
+                    <input type="number" min="0" id="ki-purchased" value="${Number(it.purchasedQty || 0)}" class="w-full px-3 py-2 rounded-xl border border-blue-300 bg-blue-50/40 text-xs text-center font-bold">
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-bold text-emerald-700 mb-1">Sudah Terkirim (Qty)</label>
+                    <input type="number" min="0" id="ki-delivered" value="${Number(it.deliveredQty || 0)}" class="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50/40 text-xs text-center font-bold">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Harga Beli / HPP (Rp)</label>
+                    <input type="text" inputmode="numeric" id="ki-buy" value="${escHtml(rupiahInputInitial(it.buyPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs text-right font-bold">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Harga Jual (Rp)</label>
+                    <input type="text" inputmode="numeric" id="ki-sell" value="${escHtml(rupiahInputInitial(it.sellPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs text-right font-bold">
+                </div>
+            </div>`;
+            openAppModal('Edit Rincian Item Pengiriman — ' + po.poNumber, body,
+                `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
+                `<button type="button" onclick="saveKirimItemEdit('${escJsArg(po.id)}', ${itemIdx})" class="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">Simpan Perubahan</button>`
+            );
+        }
+
+        function saveKirimItemEdit(poId, itemIdx) {
+            const po = erpData.purchaseOrders.find(function (p) { return normId(p.id) === normId(poId); });
+            if (!po || !Array.isArray(po.items) || !po.items[itemIdx]) return;
+            const name = document.getElementById('ki-name').value.trim();
+            const qty = Number(document.getElementById('ki-qty').value || 0);
+            if (!name || qty < 1) {
+                showToast('Nama barang wajib diisi dan Qty PO minimal 1', 'error');
+                return;
+            }
+            const purchasedQty = Math.max(0, Number(document.getElementById('ki-purchased').value || 0));
+            const deliveredQty = Math.min(qty, Math.max(0, Number(document.getElementById('ki-delivered').value || 0)));
+            const buyPrice = parseRupiahInput(document.getElementById('ki-buy').value);
+            const sellPrice = parseRupiahInput(document.getElementById('ki-sell').value);
+
+            const updated = Object.assign({}, po.items[itemIdx], {
+                name: name,
+                materialCode: document.getElementById('ki-code').value.trim(),
+                spec: document.getElementById('ki-spec').value.trim() || '--',
+                uom: document.getElementById('ki-uom').value || 'PCS',
+                qty: qty,
+                purchasedQty: purchasedQty,
+                deliveredQty: deliveredQty,
+                buyPrice: buyPrice,
+                sellPrice: sellPrice
+            });
+            po.items[itemIdx] = updated;
+            upsertMasterProduct({
+                code: updated.materialCode,
+                name: updated.name,
+                category: updated.category,
+                spec: updated.spec,
+                uom: updated.uom,
+                buyPrice: buyPrice,
+                sellPrice: sellPrice
+            });
+            recalcPODeliveryStatus(po);
+            closeAppModal();
+            syncToSpreadsheet(false);
+            renderKirimPOModule();
+            showToast('Rincian item pengiriman berhasil diperbarui');
+        }
+
+        function deleteKirimItem(poId, itemIdx) {
+            const po = erpData.purchaseOrders.find(function (p) { return normId(p.id) === normId(poId); });
+            if (!po || !Array.isArray(po.items) || !po.items[itemIdx]) return;
+            if (po.items.length <= 1) {
+                showToast('Minimal harus ada 1 item barang dalam PO', 'warn');
+                return;
+            }
+            const it = po.items[itemIdx];
+            openAppModal('Hapus Item Pengiriman',
+                `<p class="text-sm text-slate-600">Yakin ingin menghapus item <b>${escHtml(it.name)}</b> dari rincian pengiriman PO <b>${escHtml(po.poNumber)}</b>?</p>`,
+                `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
+                `<button type="button" onclick="confirmDeleteKirimItem('${escJsArg(po.id)}', ${itemIdx})" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer">Hapus</button>`,
+                'max-w-md'
+            );
+        }
+
+        function confirmDeleteKirimItem(poId, itemIdx) {
+            const po = erpData.purchaseOrders.find(function (p) { return normId(p.id) === normId(poId); });
+            if (!po || !Array.isArray(po.items) || !po.items[itemIdx]) return;
+            if (po.items.length <= 1) {
+                closeAppModal();
+                showToast('Minimal harus ada 1 item barang dalam PO', 'warn');
+                return;
+            }
+            po.items.splice(itemIdx, 1);
+            recalcPODeliveryStatus(po);
+            closeAppModal();
+            syncToSpreadsheet(false);
+            renderKirimPOModule();
+            showToast('Item berhasil dihapus dari rincian pengiriman PO');
+        }
+
+        function openEditDeliveryModal(delId) {
+            const d = erpData.deliveries.find(function (x) { return normId(x.id) === normId(delId); });
+            if (!d) return;
+            const body = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">No. Surat Jalan *</label>
+                    <input id="ed-sj-num" value="${escHtml(d.sjNumber || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Tanggal Kirim</label>
+                    <input type="date" id="ed-date" value="${escHtml(d.date || todayISO())}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Tujuan Pengiriman</label>
+                    <input id="ed-dest" value="${escHtml(d.destination || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Armada / Driver / Resi</label>
+                    <input id="ed-driver" value="${escHtml(d.driver || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Catatan</label>
+                    <input id="ed-note" value="${escHtml(d.note || '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs">
+                </div>
+            </div>
+            <div class="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 text-slate-500 uppercase text-[10px]">
+                        <tr>
+                            <th class="px-3 py-2">Barang</th>
+                            <th class="px-3 py-2 text-center">Qty Kirim</th>
+                            <th class="px-3 py-2 text-right">Harga Satuan (Rp)</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        ${(d.items || []).map(function (it, idx) {
+                            return `<tr>
+                                <td class="px-3 py-2 font-semibold text-slate-800">${escHtml(it.name)} <span class="text-[10px] text-slate-400">(${escHtml(it.uom || 'PCS')})</span></td>
+                                <td class="px-3 py-2 text-center"><input type="number" min="0" id="ed-qty-${idx}" value="${Number(it.qtySent || 0)}" class="w-20 px-2 py-1 rounded-lg border border-slate-300 text-center font-bold text-xs"></td>
+                                <td class="px-3 py-2 text-right"><input type="text" inputmode="numeric" id="ed-price-${idx}" value="${escHtml(rupiahInputInitial(it.unitPrice))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-32 px-2 py-1 rounded-lg border border-slate-300 text-right font-bold text-xs"></td>
+                            </tr>`;
+                        }).join('')}
+                    </tbody>
+                </table>
+            </div>`;
+            openAppModal('Edit Riwayat Pengiriman — ' + d.sjNumber, body,
+                `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
+                `<button type="button" onclick="saveDeliveryEdit('${escJsArg(d.id)}')" class="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">Simpan Perubahan</button>`,
+                'max-w-2xl'
+            );
+        }
+
+        function saveDeliveryEdit(delId) {
+            const d = erpData.deliveries.find(function (x) { return normId(x.id) === normId(delId); });
+            if (!d) return;
+            const sjNumber = (document.getElementById('ed-sj-num').value || '').trim();
+            if (!sjNumber) { showToast('Nomor Surat Jalan wajib diisi', 'error'); return; }
+
+            const po = findPOByRef(d.poId, d.poNumber);
+            const newItems = [];
+            let totalValue = 0;
+
+            (d.items || []).forEach(function (oldIt, idx) {
+                const newQty = Math.max(0, Number((document.getElementById('ed-qty-' + idx) || {}).value || 0));
+                const newPrice = parseRupiahInput((document.getElementById('ed-price-' + idx) || {}).value);
+                if (newQty > 0) {
+                    newItems.push(Object.assign({}, oldIt, {
+                        qtySent: newQty,
+                        unitPrice: newPrice,
+                        totalDeliveredAfter: Math.max(0, Number(oldIt.totalDeliveredAfter || 0) + (newQty - Number(oldIt.qtySent || 0)))
+                    }));
+                    totalValue += newQty * newPrice;
+                }
+            });
+
+            if (newItems.length === 0) {
+                showToast('Minimal harus ada 1 item dengan Qty Kirim > 0. Gunakan tombol Hapus untuk menghapus Surat Jalan.', 'warn');
+                return;
+            }
+
+            if (po && Array.isArray(po.items)) {
+                (d.items || []).forEach(function (oldIt, idx) {
+                    const newQty = Math.max(0, Number((document.getElementById('ed-qty-' + idx) || {}).value || 0));
+                    const delta = newQty - Number(oldIt.qtySent || 0);
+                    if (delta !== 0) {
+                        const poItem = findPOItemForDeliveryItem(po, oldIt);
+                        if (poItem) {
+                            poItem.deliveredQty = Math.min(Number(poItem.qty || 0), Math.max(0, Number(poItem.deliveredQty || 0) + delta));
+                        }
+                    }
+                });
+                recalcPODeliveryStatus(po);
+            }
+
+            d.sjNumber = sjNumber;
+            d.date = document.getElementById('ed-date').value || d.date || todayISO();
+            d.destination = document.getElementById('ed-dest').value.trim();
+            d.driver = document.getElementById('ed-driver').value.trim();
+            d.note = document.getElementById('ed-note').value.trim();
+            d.items = newItems;
+            d.totalValue = totalValue;
+
+            if (po) {
+                po.shippingNote = (d.note || po.deliveryStatus) + (d.driver ? (' (' + d.driver + ')') : '');
+            }
+
+            closeAppModal();
+            syncToSpreadsheet(false);
+            renderKirimPOModule();
+            showToast('Data Surat Jalan & progres pengiriman PO berhasil diperbarui');
+        }
+
+        function deleteDelivery(delId) {
+            const d = erpData.deliveries.find(function (x) { return normId(x.id) === normId(delId); });
+            if (!d) return;
+            openAppModal('Hapus Surat Jalan',
+                `<p class="text-sm text-slate-600">Yakin ingin menghapus riwayat pengiriman <b>${escHtml(d.sjNumber)}</b>? Qty terkirim pada PO terkait akan dikembalikan otomatis.</p>`,
+                `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
+                `<button type="button" onclick="confirmDeleteDelivery('${escJsArg(d.id)}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer">Hapus</button>`,
+                'max-w-md'
+            );
+        }
+
+        function confirmDeleteDelivery(delId) {
+            const d = erpData.deliveries.find(function (x) { return normId(x.id) === normId(delId); });
+            if (d) {
+                const po = findPOByRef(d.poId, d.poNumber);
+                if (po && Array.isArray(po.items)) {
+                    (d.items || []).forEach(function (dit) {
+                        const poItem = findPOItemForDeliveryItem(po, dit);
+                        if (poItem) {
+                            poItem.deliveredQty = Math.max(0, Number(poItem.deliveredQty || 0) - Number(dit.qtySent || 0));
+                        }
+                    });
+                    recalcPODeliveryStatus(po);
+                    if (po.deliveryStatus === 'Belum Dikirim') {
+                        po.shippingNote = '';
+                    }
+                }
+            }
+            erpData.deliveries = erpData.deliveries.filter(function (x) { return normId(x.id) !== normId(delId); });
+            closeAppModal();
+            syncToSpreadsheet(false);
+            renderKirimPOModule();
+            showToast('Surat Jalan dihapus & Qty terkirim pada PO telah dikembalikan');
         }
 
         // ==================== 8. STATUS PO ====================
@@ -4021,7 +4982,7 @@
             openAppModal('Catat Pembayaran Piutang',
                 `<div class="text-xs text-slate-600 mb-2">Invoice <b>${escHtml(inv.invNumber)}</b> &bull; Sisa Piutang: <b class="text-rose-600">${fmtRp(inv.remaining)}</b></div>` +
                 `<label class="block text-xs font-bold text-slate-700 mb-1">Nominal Diterima (Rp)</label>` +
-                `<input type="number" id="pay-inv-amount" value="${Number(inv.remaining)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-bold">`,
+                `<input type="text" inputmode="numeric" id="pay-inv-amount" value="${escHtml(rupiahInputInitial(inv.remaining))}" oninput="onRupiahInputMask(this, true)" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm text-right font-bold">`,
                 `<button type="button" onclick="closeAppModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold cursor-pointer">Batal</button>` +
                 `<button type="button" onclick="confirmPayInvoice('${escJsArg(id)}')" class="px-5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer">Simpan Pembayaran</button>`,
                 'max-w-md'
@@ -4030,7 +4991,7 @@
 
         function confirmPayInvoice(id) {
             const inv = erpData.invoices.find(function (i) { return normId(i.id) === normId(id); });
-            const amt = Number(document.getElementById('pay-inv-amount').value || 0);
+            const amt = parseRupiahInput(document.getElementById('pay-inv-amount').value);
             if (!inv || amt <= 0) { showToast('Nominal tidak valid', 'error'); return; }
             inv.remaining = Math.max(0, Number(inv.remaining) - amt);
             inv.status = inv.remaining <= 0 ? 'Lunas' : 'Dibayar Sebagian';
@@ -4287,7 +5248,7 @@
                 </div>
                 <div class="sm:col-span-2">
                     <label class="block text-xs font-bold text-slate-700 mb-1">Nominal (Rp) *</label>
-                    <input type="number" min="0" id="exp-amount" value="${existing && Number(existing.amount || 0) > 0 ? Number(existing.amount) : ''}" placeholder="Masukkan nominal biaya (Rp)" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-bold">
+                    <input type="text" inputmode="numeric" id="exp-amount" value="${escHtml(rupiahInputInitial(existing ? existing.amount : 0))}" oninput="onRupiahInputMask(this, true)" placeholder="Masukkan nominal biaya (Rp)" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm text-right font-bold">
                 </div>
             </div>`;
             openAppModal(existing ? (Number(existing.amount || 0) <= 0 ? 'Isi Biaya Pengeluaran PO' : 'Edit Catatan Pengeluaran') : 'Catat Pengeluaran Baru', body,
@@ -4304,7 +5265,7 @@
 
         function saveExpense(id) {
             const desc = document.getElementById('exp-desc').value.trim();
-            const amount = Number(document.getElementById('exp-amount').value || 0);
+            const amount = parseRupiahInput(document.getElementById('exp-amount').value);
             if (!desc || isNaN(amount) || amount < 0) {
                 showToast('Keterangan wajib diisi dan nominal tidak boleh negatif', 'error');
                 return;
@@ -4764,10 +5725,10 @@
         // ==================== 12. PENGATURAN PORTAL, CLOUD API & BACKUP ====================
         function getCodeGsTemplate() {
             return [
-                "// === ProcureFlow ERP - Google Apps Script Cloud REST API (v5.0 - GitHub & Vercel) ===",
+                "// === ProcureFlow ERP - Google Apps Script Cloud REST API (v5.1 - GitHub & Vercel) ===",
                 "const SPREADSHEET_ID = ''; // Kosongkan jika script menempel langsung di Google Sheets",
                 "const SECRET_TOKEN = '';   // Opsional: isi token rahasia agar API lebih aman",
-                "const API_VERSION = '5.0';",
+                "const API_VERSION = '5.1';",
                 "const JSON_STORE_SHEET = 'ERP_JSON_STORE';",
                 "const MAX_CHUNK_LENGTH = 45000;",
                 "",
@@ -4787,141 +5748,42 @@
                 "const NUMBER_FIELDS = { omzet:true, hpp:true, opex:true, piutang:true, utang:true, totalBuy:true, buyPrice:true, sellPrice:true, dpAmount:true, extraDiscount:true, vatRate:true, pphAmount:true, amount:true, discount:true, subTotal:true, vatAmount:true, total:true, remaining:true, totalValue:true };",
                 "const BOOLEAN_FIELDS = { expenseAutoSynced:true, autoFromPO:true };",
                 "",
-                "function getDefaultUsers() {",
-                "  return [",
-                "    { role:'owner', label:'Portal Owner', displayName:'Owner Grup', username:'owner', password:'owner123' },",
-                "    { role:'admin1', label:'Portal Admin1', displayName:'Admin 1 (PO & Pengeluaran)', username:'admin1', password:'admin123' },",
-                "    { role:'admin3', label:'Portal Admin3', displayName:'Admin 3 (Kontrol Pengiriman)', username:'admin3', password:'admin321' }",
-                "  ];",
-                "}",
+                "function parseFlexibleNum(v) { if (v===undefined||v===null||v==='') return 0; if (typeof v==='number') return isFinite(v)?Math.round(v):0; let s=String(v).trim().replace(/rp\\.?/gi,'').replace(/,-$/g,'').replace(/\\s+/g,'').replace(/[^0-9.,-]/g,''); if(!s||s==='-') return 0; const neg=s.charAt(0)==='-'; s=s.replace(/-/g,''); const hd=s.indexOf('.')!==-1, hc=s.indexOf(',')!==-1; if(hd&&hc){ s=s.lastIndexOf(',')>s.lastIndexOf('.')?s.replace(/\\./g,'').replace(',','.'):s.replace(/,/g,''); } else if(hd){ s=((s.match(/\\./g)||[]).length>1||/^[1-9]\\d*\\.\\d{3}$/.test(s))?s.replace(/\\./g,''):s; } else if(hc){ s=((s.match(/,/g)||[]).length>1||/^[1-9]\\d*,\\d{3}$/.test(s))?s.replace(/,/g,''):s.replace(',','.'); } const n=parseFloat(s); return isFinite(n)?Math.round(neg?-n:n):0; }",
+                "function safeArr(v) { if(Array.isArray(v)) return v; if(typeof v!=='string'||!v.trim()) return []; let c=v.trim(); for(let i=0;i<2;i++){ try{ const p=JSON.parse(c); if(Array.isArray(p)) return p; if(typeof p==='string'){c=p;continue;} return []; }catch(e){return [];} } return []; }",
+                "function pickVal(o, ks, fb) { for(let i=0;i<ks.length;i++){ const v=o[ks[i]]; if(v!==undefined&&v!==null&&String(v).trim()!=='') return v; } return fb; }",
+                "function getDefaultUsers() { return [ { role:'owner', label:'Portal Owner', displayName:'Owner Grup', username:'owner', password:'owner123' }, { role:'admin1', label:'Portal Admin1', displayName:'Admin 1 (PO & Pengeluaran)', username:'admin1', password:'admin123' }, { role:'admin3', label:'Portal Admin3', displayName:'Admin 3 (Kontrol Pengiriman)', username:'admin3', password:'admin321' } ]; }",
                 "function getSpreadsheet() { return SPREADSHEET_ID ? SpreadsheetApp.openById(SPREADSHEET_ID) : SpreadsheetApp.getActiveSpreadsheet(); }",
                 "function jsonOut(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }",
                 "function formatError(e) { return String(e && e.message ? e.message : e); }",
-                "",
-                "function setupERPDatabase() {",
-                "  const ss = getSpreadsheet();",
-                "  getOrCreateJsonStoreSheet(ss);",
-                "  Object.keys(SHEET_SCHEMAS).forEach(function(name) {",
-                "    let sh = ss.getSheetByName(name) || ss.insertSheet(name);",
-                "    const h = SHEET_SCHEMAS[name];",
-                "    if (sh.getLastRow() === 0) { sh.getRange(1,1,1,h.length).setValues([h]); formatHeaderRow(sh, h.length); }",
-                "  });",
-                "}",
-                "function doGet(e) {",
-                "  try {",
-                "    const act = (e && e.parameter && e.parameter.action) ? String(e.parameter.action) : 'status';",
-                "    if (act === 'ping') { const st = readStoreWithMeta(); return jsonOut({ ok:true, message:'Koneksi Cloud API berhasil!', version:API_VERSION, initialized:st.initialized, updatedAt:st.updatedAt||null }); }",
-                "    return jsonOut({ ok:true, service:'ProcureFlow ERP Cloud REST API', version:API_VERSION, status:'running', time:new Date().toISOString() });",
-                "  } catch (err) { return jsonOut({ ok:false, error:formatError(err) }); }",
-                "}",
-                "function doPost(e) {",
-                "  try {",
-                "    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');",
-                "    if (SECRET_TOKEN && String(body.token||'').trim() !== SECRET_TOKEN) return jsonOut({ ok:false, error:'Token API tidak valid.' });",
-                "    const act = String(body.action||'').trim();",
-                "    if (act === 'ping') { const st = readStoreWithMeta(); return jsonOut({ ok:true, message:'Koneksi Cloud API v'+API_VERSION+' berhasil!', version:API_VERSION, initialized:st.initialized, updatedAt:st.updatedAt||null }); }",
-                "    if (act === 'getData') return jsonOut(handleGetData());",
-                "    if (act === 'syncAll') return jsonOut(handleSyncAll(body.data));",
-                "    if (act === 'verifyLogin') return jsonOut(handleVerifyLogin(body));",
-                "    if (act === 'setup') { setupERPDatabase(); return jsonOut({ ok:true, message:'Database ERP siap digunakan.' }); }",
-                "    return jsonOut({ ok:false, error:'Action API tidak dikenal: ' + act });",
-                "  } catch (err) { return jsonOut({ ok:false, error:formatError(err) }); }",
-                "}",
+                "function setupERPDatabase() { const ss=getSpreadsheet(); getOrCreateJsonStoreSheet(ss); Object.keys(SHEET_SCHEMAS).forEach(function(n){ let sh=ss.getSheetByName(n)||ss.insertSheet(n); const h=SHEET_SCHEMAS[n]; if(sh.getLastRow()===0){ sh.getRange(1,1,1,h.length).setValues([h]); formatHeaderRow(sh,h.length); } }); }",
+                "function doGet(e) { try { const a=(e&&e.parameter&&e.parameter.action)?String(e.parameter.action):'status'; if(a==='ping'){ const st=readStoreWithMeta(); return jsonOut({ ok:true, message:'Koneksi Cloud API v'+API_VERSION+' berhasil!', version:API_VERSION, initialized:st.initialized, updatedAt:st.updatedAt||null }); } if(a==='getData'){ if(SECRET_TOKEN && String((e.parameter&&e.parameter.token)||'').trim()!==SECRET_TOKEN) return jsonOut({ ok:false, error:'Token API tidak valid.' }); return jsonOut(handleGetData()); } return jsonOut({ ok:true, service:'ProcureFlow ERP Cloud REST API', version:API_VERSION, status:'running', time:new Date().toISOString() }); } catch(err){ return jsonOut({ ok:false, error:formatError(err) }); } }",
+                "function doPost(e) { try { const b=JSON.parse((e&&e.postData&&e.postData.contents)||'{}'); if(SECRET_TOKEN&&String(b.token||'').trim()!==SECRET_TOKEN) return jsonOut({ ok:false, error:'Token API tidak valid.' }); const a=String(b.action||'').trim(); if(a==='ping'){ const st=readStoreWithMeta(); return jsonOut({ ok:true, message:'Koneksi Cloud API v'+API_VERSION+' berhasil!', version:API_VERSION, initialized:st.initialized, updatedAt:st.updatedAt||null }); } if(a==='getData') return jsonOut(handleGetData()); if(a==='syncAll') return jsonOut(handleSyncAll(b.data)); if(a==='verifyLogin') return jsonOut(handleVerifyLogin(b)); if(a==='setup'){ setupERPDatabase(); return jsonOut({ ok:true, message:'Database ERP siap.' }); } return jsonOut({ ok:false, error:'Action tidak dikenal: '+a }); } catch(err){ return jsonOut({ ok:false, error:formatError(err) }); } }",
                 "function getInitialERPData() { return JSON.stringify(handleGetData()); }",
                 "function syncAllERPData(s) { return JSON.stringify(handleSyncAll(typeof s==='string'?JSON.parse(s):s)); }",
                 "function verifyPortalLogin(s) { return JSON.stringify(handleVerifyLogin(typeof s==='string'?JSON.parse(s):s)); }",
-                "function handleGetData() {",
-                "  const st = readStoreWithMeta();",
-                "  if (!st.initialized) return { ok:true, initialized:false, version:API_VERSION, users:getDefaultUsers(), updatedAt:null };",
-                "  const d = st.data;",
-                "  return Object.assign({ ok:true, initialized:true, version:API_VERSION, updatedAt:st.updatedAt||null }, d);",
-                "}",
-                "function handleSyncAll(raw) {",
-                "  if (!raw || typeof raw !== 'object') return { ok:false, error:'Payload syncAll tidak valid.' };",
-                "  const lock = LockService.getScriptLock();",
-                "  if (!lock.tryLock(15000)) return { ok:false, error:'Server sibuk, coba lagi.' };",
-                "  try {",
-                "    const clean = sanitizeERPState(raw);",
-                "    const updatedAt = new Date().toISOString();",
-                "    writeChunkedJsonStore(clean, updatedAt);",
-                "    mirrorAllCollectionsToSheets(clean);",
-                "    return { ok:true, initialized:true, updatedAt:updatedAt, version:API_VERSION };",
-                "  } finally { lock.releaseLock(); }",
-                "}",
-                "function handleVerifyLogin(p) {",
-                "  const role = String((p&&p.role)||'').trim().toLowerCase(), u = String((p&&p.username)||'').trim().toLowerCase(), pw = String((p&&p.password)||'');",
-                "  if (!u || !pw) return { ok:false, error:'Username dan password wajib diisi.' };",
-                "  const st = readStoreWithMeta();",
-                "  const users = (st.initialized && st.data && Array.isArray(st.data.users)) ? normalizeUsersList(st.data.users) : getDefaultUsers();",
-                "  let m = users.find(function(x){ return String(x.role||'').toLowerCase()===role && String(x.username||'').trim().toLowerCase()===u && String(x.password||'')===pw; });",
-                "  if (!m) m = users.find(function(x){ return String(x.username||'').trim().toLowerCase()===u && String(x.password||'')===pw; });",
-                "  if (!m) return { ok:false, error:'Username atau password tidak sesuai.' };",
-                "  return { ok:true, user:{ role:m.role, label:m.label, displayName:m.displayName, username:m.username } };",
-                "}",
-                "function getOrCreateJsonStoreSheet(ss) {",
-                "  let sh = ss.getSheetByName(JSON_STORE_SHEET);",
-                "  if (!sh) { sh = ss.insertSheet(JSON_STORE_SHEET); sh.getRange('A1').setValue(JSON.stringify({ initialized:false, chunks:0, version:API_VERSION })); try{sh.hideSheet();}catch(e){} }",
-                "  return sh;",
-                "}",
-                "function writeChunkedJsonStore(obj, updatedAt) {",
-                "  const sh = getOrCreateJsonStoreSheet(getSpreadsheet());",
-                "  const s = JSON.stringify(obj), chunks = [];",
-                "  for (let i=0; i<s.length; i+=MAX_CHUNK_LENGTH) chunks.push([s.substring(i, i+MAX_CHUNK_LENGTH)]);",
-                "  sh.clearContents();",
-                "  sh.getRange('A1').setValue(JSON.stringify({ initialized:true, chunks:chunks.length, updatedAt:updatedAt, version:API_VERSION }));",
-                "  if (chunks.length > 0) sh.getRange(2, 1, chunks.length, 1).setValues(chunks);",
-                "}",
-                "function readStoreWithMeta() {",
-                "  const ss = getSpreadsheet(), sh = ss.getSheetByName(JSON_STORE_SHEET);",
-                "  if (sh && sh.getLastRow() >= 1) {",
-                "    const a1 = String(sh.getRange('A1').getValue()||'').trim();",
-                "    if (a1) { try { const p = JSON.parse(a1);",
-                "      if (p && typeof p.chunks === 'number') {",
-                "        if (!p.initialized || p.chunks <= 0) { const lg = tryReadFromLegacySheets(ss); return lg.hasData ? { initialized:true, data:lg.data, updatedAt:null } : { initialized:false, data:null, updatedAt:null }; }",
-                "        const rows = sh.getRange(2, 1, Math.min(sh.getLastRow(), 1+p.chunks)-1, 1).getValues();",
-                "        return { initialized:true, data:sanitizeERPState(JSON.parse(rows.map(function(r){return String(r[0]||'');}).join(''))), updatedAt:p.updatedAt||null };",
-                "      }",
-                "      if (p && hasAnyERPCollectionData(p)) return { initialized:true, data:sanitizeERPState(p), updatedAt:null };",
-                "    } catch(e){} }",
-                "  }",
-                "  const lg2 = tryReadFromLegacySheets(ss);",
-                "  return lg2.hasData ? { initialized:true, data:lg2.data, updatedAt:null } : { initialized:false, data:null, updatedAt:null };",
-                "}",
-                "function mirrorAllCollectionsToSheets(obj) {",
-                "  const ss = getSpreadsheet();",
-                "  Object.keys(COLLECTION_TO_SHEET).forEach(function(k) {",
-                "    const nm = COLLECTION_TO_SHEET[k], h = SHEET_SCHEMAS[nm], list = Array.isArray(obj[k]) ? obj[k] : [];",
-                "    let sh = ss.getSheetByName(nm) || ss.insertSheet(nm);",
-                "    sh.clearContents();",
-                "    const mat = [h];",
-                "    list.forEach(function(it){ mat.push(h.map(function(c){ const v = it[c]; if (v===undefined||v===null) return ''; return (JSON_FIELDS[c]||typeof v==='object') ? JSON.stringify(v) : v; })); });",
-                "    sh.getRange(1, 1, mat.length, h.length).setValues(mat); formatHeaderRow(sh, h.length);",
-                "  });",
-                "}",
-                "function tryReadFromLegacySheets(ss) {",
-                "  const out = {}; let has = false;",
-                "  Object.keys(COLLECTION_TO_SHEET).forEach(function(k) {",
-                "    const sh = ss.getSheetByName(COLLECTION_TO_SHEET[k]);",
-                "    if (!sh || sh.getLastRow() < 2) { out[k] = []; return; }",
-                "    const vals = sh.getDataRange().getValues(), h = vals[0].map(function(x){return String(x||'').trim();}), rows = [];",
-                "    for (let r=1; r<vals.length; r++) {",
-                "      if (vals[r].every(function(c){return String(c===null?'':c).trim()==='';})) continue;",
-                "      const o = {}; h.forEach(function(c,i){ if(!c) return; const v = vals[r][i];",
-                "        if (JSON_FIELDS[c]) { try{o[c]=v?JSON.parse(String(v)):[];}catch(e){o[c]=[];} }",
-                "        else if (NUMBER_FIELDS[c]) o[c] = Number(v||0);",
-                "        else if (BOOLEAN_FIELDS[c]) o[c] = (v===true || String(v).toLowerCase()==='true');",
-                "        else if (v instanceof Date) o[c] = Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd');",
-                "        else o[c] = v===undefined||v===null ? '' : String(v);",
-                "      }); rows.push(o);",
-                "    }",
-                "    out[k] = rows; if (rows.length > 0) has = true;",
-                "  });",
-                "  return has ? { hasData:true, data:sanitizeERPState(out) } : { hasData:false, data:null };",
-                "}",
-                "function sanitizeERPState(r) { return { companies:Array.isArray(r.companies)?r.companies:[], customers:Array.isArray(r.customers)?r.customers:[], products:Array.isArray(r.products)?r.products:[], purchaseOrders:Array.isArray(r.purchaseOrders)?r.purchaseOrders:[], supplierPurchases:Array.isArray(r.supplierPurchases)?r.supplierPurchases:[], invoices:Array.isArray(r.invoices)?r.invoices:[], expenses:Array.isArray(r.expenses)?r.expenses:[], deliveries:Array.isArray(r.deliveries)?r.deliveries:[], users:normalizeUsersList(r.users) }; }",
+                "function handleGetData() { const st=readStoreWithMeta(); if(!st.initialized) return { ok:true, initialized:false, version:API_VERSION, users:getDefaultUsers(), updatedAt:null }; return Object.assign({ ok:true, initialized:true, version:API_VERSION, updatedAt:st.updatedAt||null }, st.data); }",
+                "function handleSyncAll(raw) { if(!raw||typeof raw!=='object') return { ok:false, error:'Payload syncAll tidak valid.' }; const lock=LockService.getScriptLock(); if(!lock.tryLock(15000)) return { ok:false, error:'Server sibuk.' }; try { const clean=sanitizeERPState(raw), uat=new Date().toISOString(); writeChunkedJsonStore(clean,uat); mirrorAllCollectionsToSheets(clean); return { ok:true, initialized:true, updatedAt:uat, version:API_VERSION }; } finally { lock.releaseLock(); } }",
+                "function handleVerifyLogin(p) { const r=String((p&&p.role)||'').trim().toLowerCase(), u=String((p&&p.username)||'').trim().toLowerCase(), pw=String((p&&p.password)||''); if(!u||!pw) return { ok:false, error:'Username dan password wajib diisi.' }; const st=readStoreWithMeta(); const users=(st.initialized&&st.data&&Array.isArray(st.data.users))?normalizeUsersList(st.data.users):getDefaultUsers(); let m=users.find(function(x){return String(x.role||'').toLowerCase()===r&&String(x.username||'').trim().toLowerCase()===u&&String(x.password||'')===pw;})||users.find(function(x){return String(x.username||'').trim().toLowerCase()===u&&String(x.password||'')===pw;}); if(!m) return { ok:false, error:'Username atau password tidak sesuai.' }; return { ok:true, user:{ role:m.role, label:m.label, displayName:m.displayName, username:m.username } }; }",
+                "function getOrCreateJsonStoreSheet(ss) { let sh=ss.getSheetByName(JSON_STORE_SHEET); if(!sh){ sh=ss.insertSheet(JSON_STORE_SHEET); sh.getRange('A1').setValue(JSON.stringify({ initialized:false, chunks:0, version:API_VERSION })); try{sh.hideSheet();}catch(e){} } return sh; }",
+                "function writeChunkedJsonStore(obj, uat) { const sh=getOrCreateJsonStoreSheet(getSpreadsheet()), s=JSON.stringify(obj), ch=[]; for(let i=0;i<s.length;i+=MAX_CHUNK_LENGTH) ch.push([s.substring(i,i+MAX_CHUNK_LENGTH)]); sh.clearContents(); sh.getRange('A1').setValue(JSON.stringify({ initialized:true, chunks:ch.length, updatedAt:uat, version:API_VERSION })); if(ch.length>0) sh.getRange(2,1,ch.length,1).setValues(ch); }",
+                "function readStoreWithMeta() { const ss=getSpreadsheet(), sh=ss.getSheetByName(JSON_STORE_SHEET); if(sh&&sh.getLastRow()>=1){ const a1=String(sh.getRange('A1').getValue()||'').trim(); if(a1){ try{ const p=JSON.parse(a1); if(p&&typeof p.chunks==='number'){ if(!p.initialized||p.chunks<=0){ const lg=tryReadFromLegacySheets(ss); return lg.hasData?{initialized:true,data:lg.data,updatedAt:null}:{initialized:false,data:null,updatedAt:null}; } const rows=sh.getRange(2,1,Math.min(sh.getLastRow(),1+p.chunks)-1,1).getValues(); return { initialized:true, data:sanitizeERPState(JSON.parse(rows.map(function(r){return String(r[0]||'');}).join(''))), updatedAt:p.updatedAt||null }; } if(p&&hasAnyERPCollectionData(p)) return { initialized:true, data:sanitizeERPState(p), updatedAt:null }; }catch(e){} } } const lg2=tryReadFromLegacySheets(ss); return lg2.hasData?{initialized:true,data:lg2.data,updatedAt:null}:{initialized:false,data:null,updatedAt:null}; }",
+                "function mirrorAllCollectionsToSheets(obj) { const ss=getSpreadsheet(); Object.keys(COLLECTION_TO_SHEET).forEach(function(k){ const nm=COLLECTION_TO_SHEET[k], h=SHEET_SCHEMAS[nm], list=Array.isArray(obj[k])?obj[k]:[]; let sh=ss.getSheetByName(nm)||ss.insertSheet(nm); sh.clearContents(); const mat=[h]; list.forEach(function(it){ mat.push(h.map(function(c){ const v=it[c]; if(v===undefined||v===null) return ''; return (JSON_FIELDS[c]||typeof v==='object')?JSON.stringify(v):v; })); }); sh.getRange(1,1,mat.length,h.length).setValues(mat); formatHeaderRow(sh,h.length); }); }",
+                "function tryReadFromLegacySheets(ss) { const out={}; let has=false; Object.keys(COLLECTION_TO_SHEET).forEach(function(k){ const sh=ss.getSheetByName(COLLECTION_TO_SHEET[k]); if(!sh||sh.getLastRow()<2){ out[k]=[]; return; } const vals=sh.getDataRange().getValues(), h=vals[0].map(function(x){return String(x||'').trim();}), rows=[]; for(let r=1;r<vals.length;r++){ if(vals[r].every(function(c){return String(c===null?'':c).trim()==='';})) continue; const o={}; h.forEach(function(c,i){ if(!c) return; const v=vals[r][i]; if(JSON_FIELDS[c]) o[c]=safeArr(v); else if(NUMBER_FIELDS[c]) o[c]=parseFlexibleNum(v); else if(BOOLEAN_FIELDS[c]) o[c]=(v===true||String(v).toLowerCase()==='true'); else if(v instanceof Date) o[c]=Utilities.formatDate(v,Session.getScriptTimeZone(),'yyyy-MM-dd'); else o[c]=v===undefined||v===null?'':String(v); }); rows.push(o); } out[k]=rows; if(rows.length>0) has=true; }); return has?{hasData:true,data:sanitizeERPState(out)}:{hasData:false,data:null}; }",
+                "function sanitizeERPState(r) { return { companies:Array.isArray(r.companies)?r.companies:[], customers:Array.isArray(r.customers)?r.customers:[], products:(Array.isArray(r.products)?r.products:[]).map(function(p){ return Object.assign({},p,{ buyPrice:parseFlexibleNum(pickVal(p,['buyPrice','buy_price','hargaBeli','harga_beli','costPrice','hpp'],0)), sellPrice:parseFlexibleNum(pickVal(p,['sellPrice','sell_price','hargaJual','harga_jual','unitPrice','price','harga'],0)) }); }), purchaseOrders:(Array.isArray(r.purchaseOrders)?r.purchaseOrders:[]).map(function(po){ return Object.assign({},po,{ dpAmount:parseFlexibleNum(pickVal(po,['dpAmount','dp_amount'],0)), items:safeArr(po.items).map(function(it){ return Object.assign({},it,{ qty:parseFlexibleNum(pickVal(it,['qty','quantity','jumlah'],1)), purchasedQty:parseFlexibleNum(pickVal(it,['purchasedQty','purchased_qty'],0)), deliveredQty:parseFlexibleNum(pickVal(it,['deliveredQty','delivered_qty'],0)), buyPrice:parseFlexibleNum(pickVal(it,['buyPrice','buy_price','hargaBeli','harga_beli','costPrice','hpp'],0)), sellPrice:parseFlexibleNum(pickVal(it,['sellPrice','sell_price','hargaJual','harga_jual','unitPrice','price','harga'],0)), discount:parseFlexibleNum(pickVal(it,['discount','diskon'],0)) }); }) }); }), supplierPurchases:(Array.isArray(r.supplierPurchases)?r.supplierPurchases:[]).map(function(sp){ return Object.assign({},sp,{ amount:parseFlexibleNum(sp.amount), itemsDetail:safeArr(pickVal(sp,['itemsDetail','items_detail'],[])).map(function(d){ return Object.assign({},d,{ qtyOrder:parseFlexibleNum(pickVal(d,['qtyOrder','qty_order','qty'],0)), buyPrice:parseFlexibleNum(pickVal(d,['buyPrice','buy_price','hargaBeli','price'],0)) }); }) }); }), invoices:Array.isArray(r.invoices)?r.invoices:[], expenses:Array.isArray(r.expenses)?r.expenses:[], deliveries:Array.isArray(r.deliveries)?r.deliveries:[], users:normalizeUsersList(r.users) }; }",
                 "function normalizeUsersList(raw) { const def=getDefaultUsers(), m={}; def.forEach(function(u){m[u.role]=Object.assign({},u);}); if(Array.isArray(raw)) raw.forEach(function(u){ const k=String((u&&u.role)||'').trim().toLowerCase(); if(m[k]) m[k]={ role:k, label:String(u.label||m[k].label), displayName:String(u.displayName||m[k].displayName), username:String(u.username||m[k].username).trim(), password:(u.password!==undefined&&u.password!==null&&String(u.password)!=='')?String(u.password):m[k].password }; }); return [m.owner,m.admin1,m.admin3]; }",
-                "function hasAnyERPCollectionData(o) { return Boolean(o && typeof o==='object' && Object.keys(COLLECTION_TO_SHEET).some(function(k){ return Array.isArray(o[k]) && o[k].length>0; })); }",
+                "function hasAnyERPCollectionData(o) { return Boolean(o&&typeof o==='object'&&Object.keys(COLLECTION_TO_SHEET).some(function(k){return Array.isArray(o[k])&&o[k].length>0;})); }",
                 "function formatHeaderRow(sh, n) { try { sh.getRange(1,1,1,n).setBackground('#059669').setFontColor('#ffffff').setFontWeight('bold'); sh.setFrozenRows(1); } catch(e){} }"
+            ].join('\n');
+        }
+
+        function getSqlConfigTemplate() {
+            return [
+                "-- Ringkasan: Buka file lengkap database_config.sql di repo Anda lalu jalankan di Supabase SQL Editor.",
+                "-- File tersebut membuat 9 tabel ERP + fungsi erp_safe_num + view v_latest_product_prices + RPC:",
+                "--   1) erp_ping()",
+                "--   2) erp_get_all()",
+                "--   3) erp_sync_all(payload jsonb)",
+                "--   4) erp_verify_login(p_role, p_username, p_password)"
             ].join('\n');
         }
 
@@ -4999,17 +5861,37 @@
                             <button type="button" onclick="saveAllPortalUsers()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">Simpan Perubahan Semua Akun</button>
                         </div>
 
-                        <!-- Koneksi Cloud Database (GitHub + Vercel) -->
+                        <!-- Koneksi Cloud Database (Supabase SQL / GAS / GitHub + Vercel) -->
                         <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3">
-                            <h4 class="text-sm font-extrabold text-slate-800"><i class="fa-solid fa-cloud text-emerald-600 mr-1.5"></i> Koneksi Cloud Database (Vercel / GitHub)</h4>
-                            <p class="text-xs text-slate-500">Hubungkan ke URL Web App Google Apps Script (<code class="font-mono text-[11px]">/exec</code>) agar data tersinkron lintas perangkat.</p>
+                            <h4 class="text-sm font-extrabold text-slate-800"><i class="fa-solid fa-database text-emerald-600 mr-1.5"></i> Koneksi Cloud / SQL Database (Vercel &amp; GitHub)</h4>
+                            <p class="text-xs text-slate-500">Pilih backend database Anda: <b>Google Apps Script (Sheets)</b>, <b>Supabase / PostgreSQL (SQL)</b>, atau <b>Custom SQL REST API</b>.</p>
                             <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">URL Endpoint Cloud API</label>
-                                <input id="cloud-api-url" value="${escHtml(cfg.apiUrl)}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                                <label class="block text-xs font-bold text-slate-700 mb-1">Provider Database</label>
+                                <select id="cloud-db-provider" onchange="onDbProviderChange(this.value)" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+                                    <option value="gas"${cfg.provider === 'gas' ? ' selected' : ''}>Google Apps Script (Google Sheets /exec)</option>
+                                    <option value="supabase"${cfg.provider === 'supabase' ? ' selected' : ''}>Supabase / PostgreSQL (SQL RPC)</option>
+                                    <option value="custom_sql"${cfg.provider === 'custom_sql' ? ' selected' : ''}>Custom SQL REST API (MySQL / Node / PHP)</option>
+                                </select>
                             </div>
-                            <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">API Secret Token (Opsional)</label>
-                                <input id="cloud-api-token" value="${escHtml(cfg.apiToken)}" placeholder="Kosongkan jika tidak dipakai" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                            <div id="cloud-gas-fields" class="${cfg.provider === 'supabase' ? 'hidden' : ''} space-y-3">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">URL Endpoint Cloud / SQL API</label>
+                                    <input id="cloud-api-url" value="${escHtml(cfg.apiUrl)}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">API Secret Token (Opsional)</label>
+                                    <input id="cloud-api-token" value="${escHtml(cfg.apiToken)}" placeholder="Kosongkan jika tidak dipakai" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                                </div>
+                            </div>
+                            <div id="cloud-supabase-fields" class="${cfg.provider === 'supabase' ? '' : 'hidden'} space-y-3">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">Supabase Project URL</label>
+                                    <input id="cloud-supabase-url" value="${escHtml(cfg.supabaseUrl)}" placeholder="https://xxxxxxxxxxxx.supabase.co" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">Supabase Anon / Publishable Key</label>
+                                    <input id="cloud-supabase-key" value="${escHtml(cfg.supabaseAnonKey)}" placeholder="eyJhbGciOiJIUzI1NiIs..." class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono">
+                                </div>
                             </div>
                             <label class="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
                                 <input type="checkbox" id="cloud-hide-demo" ${cfg.hideDemoBox ? 'checked' : ''} class="rounded border-slate-300">
@@ -5023,17 +5905,18 @@
                             </div>
                         </div>
 
-                        <!-- Panduan Deploy GitHub + Vercel -->
+                        <!-- Panduan Deploy GitHub + Vercel & SQL -->
                         <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3">
-                            <h4 class="text-sm font-extrabold text-slate-800"><i class="fa-brands fa-github text-slate-800 mr-1.5"></i> Panduan Deploy GitHub + Vercel &amp; API</h4>
+                            <h4 class="text-sm font-extrabold text-slate-800"><i class="fa-brands fa-github text-slate-800 mr-1.5"></i> Panduan Deploy GitHub + Vercel, GAS &amp; SQL</h4>
                             <ol class="list-decimal list-inside text-xs text-slate-600 space-y-1.5 leading-relaxed">
-                                <li>Upload file <b>index.html</b> (dan opsional <b>vercel.json</b>) ke repository GitHub Anda.</li>
-                                <li>Buka <b>vercel.com</b> &rarr; Add New Project &rarr; pilih repo tersebut &rarr; klik <b>Deploy</b>.</li>
-                                <li>Untuk sinkron lintas HP/PC: buka Google Sheets baru &rarr; <b>Extensions &rarr; Apps Script</b> &rarr; salin kode <b>Code.gs</b> di bawah &rarr; Deploy sebagai <b>Web App</b> (Execute as: <i>Me</i>, Who has access: <i>Anyone</i>).</li>
-                                <li>Tempel URL <b>/exec</b> ke kolom <i>URL Endpoint Cloud API</i> di sebelah kiri.</li>
+                                <li>Upload <b>index.html</b> (dan opsional <b>vercel.json</b>) ke repository GitHub Anda lalu deploy di Vercel / GitHub Pages.</li>
+                                <li><b>Opsi Google Sheets:</b> Salin <b>Code.gs (v5.1)</b> ke Google Sheets &rarr; Apps Script &rarr; Deploy Web App &rarr; tempel URL <b>/exec</b>.</li>
+                                <li><b>Opsi Supabase SQL:</b> Jalankan file <b>database_config.sql</b> di SQL Editor Supabase, lalu pilih provider <i>Supabase / PostgreSQL (SQL RPC)</i> dan isi URL + Anon Key.</li>
+                                <li>Jika memindahkan data lama, klik <b>Export Backup JSON</b> lalu <b>Import JSON</b>, kemudian klik <b>Push Cloud</b> agar harga produk lama ikut tersinkron.</li>
                             </ol>
                             <div class="flex flex-wrap gap-2 pt-1">
-                                <button type="button" onclick="copyTextToClipboard(getCodeGsTemplate(), 'Kode Code.gs')" class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold cursor-pointer"><i class="fa-solid fa-copy mr-1"></i> Salin Code.gs</button>
+                                <button type="button" onclick="copyTextToClipboard(getCodeGsTemplate(), 'Kode Code.gs v5.1')" class="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold cursor-pointer"><i class="fa-solid fa-copy mr-1"></i> Salin Code.gs</button>
+                                <button type="button" onclick="copyTextToClipboard(getSqlConfigTemplate(), 'Catatan database_config.sql')" class="px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-bold cursor-pointer"><i class="fa-solid fa-database mr-1"></i> Info SQL</button>
                                 <button type="button" onclick="copyTextToClipboard(getVercelJsonTemplate(), 'vercel.json')" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"><i class="fa-solid fa-copy mr-1"></i> Salin vercel.json</button>
                             </div>
                         </div>
@@ -5042,73 +5925,129 @@
             `;
         }
 
-        function changeMyPassword() {
-            const oldPwd = document.getElementById('my-old-pwd').value;
-            const newPwd = document.getElementById('my-new-pwd').value;
-            const me = erpData.users.find(function (u) { return currentUserSession && u.role === currentUserSession.role; });
-            if (!me || oldPwd !== me.password) { showToast('Password lama tidak sesuai', 'error'); return; }
-            if (!newPwd || newPwd.length < 4) { showToast('Password baru minimal 4 karakter', 'error'); return; }
-            me.password = newPwd;
-            syncToSpreadsheet(false);
-            renderSettingsModule();
-            showToast('Password berhasil diperbarui');
+        function onDbProviderChange(provider) {
+            const gasBox = document.getElementById('cloud-gas-fields');
+            const supaBox = document.getElementById('cloud-supabase-fields');
+            if (provider === 'supabase') {
+                if (gasBox) gasBox.classList.add('hidden');
+                if (supaBox) supaBox.classList.remove('hidden');
+            } else {
+                if (gasBox) gasBox.classList.remove('hidden');
+                if (supaBox) supaBox.classList.add('hidden');
+            }
         }
-
-        function saveAllPortalUsers() {
-            erpData.users.forEach(function (u) {
-                const n = document.getElementById('usr-name-' + u.role);
-                const un = document.getElementById('usr-user-' + u.role);
-                const pw = document.getElementById('usr-pwd-' + u.role);
-                if (n && n.value.trim()) u.displayName = n.value.trim();
-                if (un && un.value.trim()) u.username = un.value.trim();
-                if (pw && pw.value) u.password = pw.value;
-            });
-            syncToSpreadsheet(false);
-            showToast('Semua akun portal berhasil diperbarui');
-        }
-
         function saveCloudSettingsFromUI() {
+            const provider = (document.getElementById('cloud-db-provider') || {}).value || 'gas';
             const apiUrl = (document.getElementById('cloud-api-url') || {}).value || '';
             const apiToken = (document.getElementById('cloud-api-token') || {}).value || '';
+            const supabaseUrl = (document.getElementById('cloud-supabase-url') || {}).value || '';
+            const supabaseAnonKey = (document.getElementById('cloud-supabase-key') || {}).value || '';
             const hideDemoBox = Boolean((document.getElementById('cloud-hide-demo') || {}).checked);
-            saveCloudConfig({ apiUrl: apiUrl, apiToken: apiToken, hideDemoBox: hideDemoBox });
+            saveCloudConfig({ provider: provider, apiUrl: apiUrl, apiToken: apiToken, supabaseUrl: supabaseUrl, supabaseAnonKey: supabaseAnonKey, hideDemoBox: hideDemoBox });
             updateLoginDemoBoxVisibility();
             setSyncBadge(getDeployEnvironmentLabel());
             renderSettingsModule();
-            showToast('Konfigurasi Cloud API disimpan');
+            showToast('Konfigurasi ' + getCloudSourceLabel() + ' disimpan');
         }
 
         function testCloudConnection() {
+            const provider = (document.getElementById('cloud-db-provider') || {}).value || 'gas';
             const apiUrl = ((document.getElementById('cloud-api-url') || {}).value || '').trim();
             const apiToken = ((document.getElementById('cloud-api-token') || {}).value || '').trim();
-            if (!apiUrl) { showToast('Masukkan URL Endpoint Cloud API terlebih dahulu', 'warn'); return; }
-            saveCloudConfig({ apiUrl: apiUrl, apiToken: apiToken, hideDemoBox: Boolean((document.getElementById('cloud-hide-demo') || {}).checked) });
-            showToast('Menguji koneksi ke Cloud API...');
+            const supabaseUrl = ((document.getElementById('cloud-supabase-url') || {}).value || '').trim();
+            const supabaseAnonKey = ((document.getElementById('cloud-supabase-key') || {}).value || '').trim();
+            const hideDemoBox = Boolean((document.getElementById('cloud-hide-demo') || {}).checked);
+            if (provider === 'supabase' && (!supabaseUrl || !supabaseAnonKey)) {
+                showToast('Masukkan Supabase Project URL dan Anon Key terlebih dahulu', 'warn');
+                return;
+            }
+            if (provider !== 'supabase' && !apiUrl) {
+                showToast('Masukkan URL Endpoint Cloud / SQL API terlebih dahulu', 'warn');
+                return;
+            }
+            saveCloudConfig({ provider: provider, apiUrl: apiUrl, apiToken: apiToken, supabaseUrl: supabaseUrl, supabaseAnonKey: supabaseAnonKey, hideDemoBox: hideDemoBox });
+            showToast('Menguji koneksi ke ' + getCloudSourceLabel() + '...');
             callCloudApi('ping')
                 .then(function (res) {
-                    if (res && res.ok) showToast(res.message || 'Koneksi Cloud API berhasil!');
-                    else showToast((res && res.error) || 'Cloud API menolak permintaan', 'error');
+                    if (res && res.ok) showToast(res.message || ('Koneksi ' + getCloudSourceLabel() + ' berhasil!'));
+                    else showToast((res && res.error) || 'Server menolak permintaan', 'error');
                 })
                 .catch(function (err) {
                     showToast('Koneksi gagal: ' + (err && err.message ? err.message : err), 'error');
                 });
         }
 
+        function changeMyPassword() {
+            const oldPwd = (document.getElementById('my-old-pwd') || {}).value || '';
+            const newPwd = (document.getElementById('my-new-pwd') || {}).value || '';
+            if (!currentUserSession) return;
+            const userObj = erpData.users.find(function (u) { return u.role === currentUserSession.role; });
+            if (!userObj) return;
+            if (!oldPwd || !newPwd) {
+                showToast('Password lama dan password baru wajib diisi', 'error');
+                return;
+            }
+            if (String(userObj.password) !== oldPwd) {
+                showToast('Password lama tidak sesuai', 'error');
+                return;
+            }
+            userObj.password = newPwd;
+            document.getElementById('my-old-pwd').value = '';
+            document.getElementById('my-new-pwd').value = '';
+            syncToSpreadsheet(false);
+            showToast('Password akun ' + userObj.label + ' berhasil diperbarui');
+        }
+
+        function saveAllPortalUsers() {
+            if (!currentUserSession || currentUserSession.role !== 'owner') return;
+            let invalid = false;
+            erpData.users.forEach(function (u) {
+                const nameEl = document.getElementById('usr-name-' + u.role);
+                const userEl = document.getElementById('usr-user-' + u.role);
+                const pwdEl = document.getElementById('usr-pwd-' + u.role);
+                const newName = nameEl ? nameEl.value.trim() : u.displayName;
+                const newUser = userEl ? userEl.value.trim() : u.username;
+                const newPwd = pwdEl ? pwdEl.value : u.password;
+                if (!newUser || !newPwd) {
+                    invalid = true;
+                    return;
+                }
+                u.displayName = newName || newUser;
+                u.username = newUser;
+                u.password = newPwd;
+            });
+            if (invalid) {
+                showToast('Username dan password semua akun tidak boleh kosong', 'error');
+                return;
+            }
+            const me = erpData.users.find(function (u) { return u.role === currentUserSession.role; });
+            if (me) {
+                currentUserSession.displayName = me.displayName;
+                currentUserSession.username = me.username;
+                const topName = document.getElementById('topbar-user-name');
+                const topInit = document.getElementById('topbar-user-initial');
+                if (topName) topName.textContent = me.displayName;
+                if (topInit) topInit.textContent = (me.displayName || 'U').charAt(0).toUpperCase();
+            }
+            syncToSpreadsheet(false);
+            renderSettingsModule();
+            showToast('Semua akun 3 portal berhasil diperbarui');
+        }
+
         function exportERPDataJSON() {
             try {
-                const jsonStr = JSON.stringify(erpData, null, 2);
-                const blob = new Blob([jsonStr], { type: 'application/json' });
+                const blob = new Blob([JSON.stringify(erpData, null, 2)], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = 'procureflow-backup-' + todayISO() + '.json';
+                a.download = 'procureflow-erp-backup-' + todayISO() + '.json';
                 document.body.appendChild(a);
                 a.click();
                 document.body.removeChild(a);
                 setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-                showToast('Backup JSON berhasil diunduh');
-            } catch (e) {
-                showToast('Gagal mengunduh backup: ' + e.message, 'error');
+                showToast('File backup JSON berhasil diunduh');
+            } catch (err) {
+                showToast('Gagal mengekspor JSON: ' + err.message, 'error');
             }
         }
 
@@ -5120,22 +6059,13 @@
                 try {
                     const parsed = JSON.parse(String(ev.target.result || '{}'));
                     const def = getDefaultState();
-                    erpData = {
-                        companies: Array.isArray(parsed.companies) ? parsed.companies : def.companies,
-                        customers: Array.isArray(parsed.customers) ? parsed.customers : def.customers,
-                        products: Array.isArray(parsed.products) ? parsed.products : def.products,
-                        purchaseOrders: Array.isArray(parsed.purchaseOrders) ? parsed.purchaseOrders : def.purchaseOrders,
-                        supplierPurchases: Array.isArray(parsed.supplierPurchases) ? parsed.supplierPurchases : def.supplierPurchases,
-                        invoices: Array.isArray(parsed.invoices) ? parsed.invoices : def.invoices,
-                        expenses: Array.isArray(parsed.expenses) ? parsed.expenses : def.expenses,
-                        deliveries: Array.isArray(parsed.deliveries) ? parsed.deliveries : def.deliveries,
-                        users: normalizeUsers(parsed.users)
-                    };
+                    erpData = normalizeERPState(parsed, def);
+                    syncMasterProductsFromAllTransactions(false);
                     syncRelatedDataWithPurchaseOrders();
                     populateGlobalCompanyFilter();
                     syncToSpreadsheet(false);
                     renderActiveTab();
-                    showToast('Data backup JSON berhasil dipulihkan');
+                    showToast('Data backup JSON berhasil dipulihkan & harga lama diselaraskan');
                 } catch (err) {
                     showToast('File JSON tidak valid: ' + err.message, 'error');
                 }
@@ -5395,6 +6325,8 @@
             appInitialized = true;
             try {
                 initPWACapabilities();
+                erpData = normalizeERPState(erpData, getDefaultState());
+                syncMasterProductsFromAllTransactions(false);
                 syncRelatedDataWithPurchaseOrders();
                 populateGlobalCompanyFilter();
                 updateLoginDemoBoxVisibility();
